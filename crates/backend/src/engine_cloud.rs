@@ -269,10 +269,10 @@ fn retry_tail(
     replay: &mut Replay,
     from: Kind,
     output: &mut impl FnMut(Event) -> Result<()>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let Some(chunks) = replay.take_for_retry() else {
         output(Event::Activity("no_result"))?;
-        return Ok(String::new());
+        return Ok((String::new(), false));
     };
     let to = from.other();
     output(Event::Activity("reconnecting"))?;
@@ -313,7 +313,7 @@ fn retry_tail(
         Duration::from_secs(4),
     );
     if stop.load(Ordering::Acquire) {
-        return Ok(String::new());
+        return Ok((String::new(), false));
     }
     let (recovered, confirmed) = retry.ok().flatten().unwrap_or_default();
     to.record(confirmed);
@@ -333,7 +333,39 @@ fn retry_tail(
             waited_ms: retry_start.elapsed().as_millis() as u32,
         })?;
     }
-    Ok(recovered)
+    Ok((recovered, confirmed))
+}
+
+fn emit_segment(
+    text: &str,
+    confirmed: bool,
+    output: &mut impl FnMut(Event) -> Result<()>,
+) -> Result<()> {
+    // final_result 也用于收起临时稿，不能用它表示云端已确认指令。
+    if !confirmed {
+        output(Event::Activity("unconfirmed"))?;
+    }
+    output(Event::Speech(super::SpeechEvent {
+        text: text.to_owned(),
+        final_result: true,
+    }))
+}
+
+#[test]
+fn retained_text_is_marked_immediately_before_the_segment_ends() {
+    for confirmed in [false, true] {
+        let mut events = Vec::new();
+        emit_segment("发送", confirmed, &mut |event| {
+            events.push(event);
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(events.pop(),Some(Event::Speech(s)) if s.final_result && s.text=="发送"));
+        if !confirmed {
+            assert!(matches!(events.pop(), Some(Event::Activity("unconfirmed"))));
+        }
+        assert!(events.is_empty());
+    }
 }
 
 fn wait_tail<T>(
@@ -478,7 +510,7 @@ pub fn run(
             Ok(Audio::End) => {
                 if let Some(ended) = turn.take() {
                     let began = Instant::now();
-                    let part = 'finish: {
+                    let (part, confirmed) = 'finish: {
                         let from = ended.kind();
                         let mut sink_failed = false;
                         let result = ended.finish(&stop, &mut counts, &mut |event| {
@@ -494,7 +526,7 @@ pub fn run(
                             return result;
                         }
                         if stop.load(Ordering::Acquire) {
-                            break 'finish String::new();
+                            break 'finish (String::new(), false);
                         }
                         let outcome = match &result {
                             Ok(s) if s.trim().is_empty() => "empty",
@@ -523,11 +555,11 @@ pub fn run(
                         match action {
                             Decision::Accept => {
                                 from.record(true);
-                                break 'finish result?;
+                                break 'finish (result?, true);
                             }
                             Decision::Keep => {
                                 from.record(false);
-                                break 'finish std::mem::take(&mut visible);
+                                break 'finish (std::mem::take(&mut visible), false);
                             }
                             Decision::Retry => {
                                 from.record(false);
@@ -543,10 +575,7 @@ pub fn run(
                     };
                     if !part.is_empty() && !stop.load(Ordering::Acquire) {
                         counts.finals += 1;
-                        output(Event::Speech(super::SpeechEvent {
-                            text: part.clone(),
-                            final_result: true,
-                        }))?;
+                        emit_segment(&part, confirmed, &mut output)?;
                     }
                     if text.len() + part.len() > (1 << 20) {
                         return Err("dictation text exceeds limit".into());

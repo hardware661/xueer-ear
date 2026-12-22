@@ -6,9 +6,8 @@
 //!   这一轮第一次开口前面没有话，算停够了。
 //! - 「单独说」：这句（云端的一个分句）从头到尾只有指令的说法。说的过程中，只要到目前为止的字
 //!   还是某个指令的开头（「删」「全部」「翻译成」），就先不打出来；一旦不是了，整句照常上屏。
-//! - 「再停一下」：中间结果已经是完整的指令、停了 `settle` 没再变，就执行，不等云端定稿。
-//! - 云端定稿把指令词吞了或改写了：豆包会把单独说的「撤回」吞成空的（2026-11-24，已经不是指令了，
-//!   别的词也可能），微信会把「翻译成英文」那句自己翻成英文（2026-11-23）。这时按中间结果执行。
+//! - 只有翻译可在停够 settle 后提前执行，并过滤微信对该指令的英文改写。
+//! - 删除、全部删除、发送只认云端定稿；超时保留的临时稿只能当文字。
 //! - 执行过指令后，这句后面要是接着说了别的话，那部分照常上屏。
 use std::time::{Duration, Instant};
 
@@ -26,7 +25,8 @@ struct Segment {
     standalone: Option<bool>,
     /// 还可能是指令：停够了，而且到目前为止的字都是某个指令的开头
     open: bool,
-    /// 已经是完整指令的那版中间结果，以及从什么时候起没变
+    unconfirmed: bool,
+    /// 已经是完整翻译指令的那版中间结果，以及从什么时候起没变
     pending: Option<(String, Instant)>,
     /// 这句里已经提前执行了的指令（说出来的那版中间结果）
     fired: Option<String>,
@@ -65,6 +65,11 @@ impl CommandGate {
         self.last_pause = Some(pause_ms);
     }
 
+    /// 下一条收句事件保留的是临时稿，不是云端确认。finished 后自动复位。
+    pub fn unconfirmed(&mut self) {
+        self.segment.unconfirmed = true;
+    }
+
     /// 这句开口前停够了没有：这一轮第一次开口，或者上次开口前停得够久
     fn paused_enough(&self) -> bool {
         self.last_pause.is_none_or(|pause| pause >= self.pause_ms)
@@ -76,6 +81,16 @@ impl CommandGate {
             // 云端把字吞了（变成空的）：记着的指令不清掉，屏幕上也没东西要改
             return Partial::Hold;
         }
+        if (self.segment.fired.is_some() || self.segment.pending.is_some())
+            && let Some(rest) = translation_echo(text)
+        {
+            if rest.is_empty() {
+                return Partial::Hold;
+            }
+            // 改写后还有正文：不再提前执行，但保留识别英文回声的依据。
+            self.segment.open = false;
+            return Partial::Type(rest.to_string());
+        }
         if let Some(word) = &self.segment.fired {
             return Partial::Type(after_command(text, word).to_string());
         }
@@ -85,7 +100,7 @@ impl CommandGate {
             self.segment.open = standalone;
         }
         if self.segment.open && starts {
-            if is_command {
+            if is_command && translation(text) {
                 match &self.segment.pending {
                     Some((old, _)) if same_words(old, text) => {}
                     _ => self.segment.pending = Some((text.to_string(), now)),
@@ -107,7 +122,7 @@ impl CommandGate {
             .pending
             .as_ref()
             .is_some_and(|(_, since)| now.duration_since(*since) >= self.settle);
-        if !ready {
+        if !self.segment.open || !ready {
             return None;
         }
         let (spoken, _) = self.segment.pending.take()?;
@@ -119,18 +134,27 @@ impl CommandGate {
     pub fn finished(&mut self, final_text: &str, is_command: bool) -> Finish {
         let segment = std::mem::take(&mut self.segment);
         if let Some(word) = segment.fired {
-            return Finish::Text(after_command(final_text, &word).to_string());
+            return Finish::Text(
+                translation_echo(final_text)
+                    .unwrap_or_else(|| after_command(final_text, &word))
+                    .to_string(),
+            );
         }
         let open = segment.standalone.unwrap_or_else(|| self.paused_enough())
             && (segment.open || segment.standalone.is_none());
-        if open && is_command {
+        if open && is_command && (!segment.unconfirmed || translation(final_text)) {
             return Finish::Command(final_text.to_string());
         }
-        if open
-            && let Some((spoken, _)) = segment.pending
-            && !contains_words(final_text, &spoken)
-        {
-            return Finish::Command(spoken);
+        if let Some((spoken, _)) = segment.pending {
+            if let Some(rest) = translation_echo(final_text) {
+                if !rest.is_empty() || !open {
+                    return Finish::Text(rest.to_string());
+                }
+                return Finish::Command(spoken);
+            }
+            if open && final_text.trim().is_empty() {
+                return Finish::Command(spoken);
+            }
         }
         Finish::Text(final_text.to_string())
     }
@@ -145,10 +169,31 @@ fn letters(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// 定稿里还有没有说出来的那几个字（不管标点）
-fn contains_words(text: &str, word: &str) -> bool {
-    let word = letters(word);
-    word.is_empty() || letters(text).contains(&word)
+// 调用方已确认是启用的指令，只允许这两种提前执行。
+fn translation(text: &str) -> bool {
+    matches!(letters(text).as_str(), "翻译成英文" | "翻译成中文")
+}
+
+// 只在本句已识别出中文翻译指令时调用。微信可能逐字改写；保留指令之后的正文。
+fn translation_echo(text: &str) -> Option<&str> {
+    let key = letters(text).to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    for phrase in [
+        "translateintoenglish",
+        "translatetoenglish",
+        "translateintochinese",
+        "translatetochinese",
+    ] {
+        if phrase.starts_with(&key) {
+            return Some("");
+        }
+        if key.starts_with(phrase) {
+            return Some(after_command(text, phrase));
+        }
+    }
+    None
 }
 
 /// 去掉开头的指令词（按字母、数字、汉字对，不管标点），返回后面接着说的；开头不是它就原样返回
@@ -165,7 +210,7 @@ fn after_command<'a>(text: &'a str, word: &str) -> &'a str {
         if !c.is_alphanumeric() {
             continue;
         }
-        if wanted.next() != Some(c) {
+        if wanted.next() != Some(c.to_ascii_lowercase()) {
             return text;
         }
         cut = i + c.len_utf8();
@@ -183,7 +228,7 @@ mod tests {
     const PAUSE: Duration = Duration::from_millis(1000);
     const SETTLE: Duration = Duration::from_millis(600);
     /// 测试里开着的指令
-    const PHRASES: [&str; 3] = ["删除", "全部删除", "翻译成英文"];
+    const PHRASES: [&str; 5] = ["删除", "全部删除", "发送", "翻译成英文", "翻译成中文"];
 
     fn gate() -> CommandGate {
         CommandGate::new(PAUSE, SETTLE)
@@ -232,10 +277,8 @@ mod tests {
         g.voice(1_300);
         let (shown, fired) = run(&mut g, &[(0, "删"), (200, "删除"), (400, "删除。")]);
         assert!(shown.iter().all(|p| *p == Partial::Hold), "{shown:?}");
-        // 「删除。」只比「删除」多了标点，不重新计时
-        assert_eq!(fired, Some((800, "删除".to_owned())));
-        // 定稿还是「删除」：已经执行过了，什么都不打
-        assert_eq!(g.finished("删除。", true), Finish::Text(String::new()));
+        assert_eq!(fired, None);
+        assert_eq!(g.finished("删除。", true), Finish::Command("删除。".into()));
     }
 
     // 主人 2026-11-24：「今天吃什么，换行」一口气说的不该算；要先停够
@@ -253,7 +296,11 @@ mod tests {
     fn the_first_words_of_a_round_count_as_paused() {
         let mut g = gate();
         let (_, fired) = run(&mut g, &[(0, "全部删除")]);
-        assert_eq!(fired, Some((600, "全部删除".to_owned())));
+        assert_eq!(fired, None);
+        assert_eq!(
+            g.finished("全部删除", true),
+            Finish::Command("全部删除".into())
+        );
     }
 
     #[test]
@@ -291,11 +338,11 @@ mod tests {
     fn speech_after_an_executed_command_is_still_typed() {
         let mut g = gate();
         g.voice(1_200);
-        let (shown, fired) = run(&mut g, &[(0, "删除"), (1_000, "删除今天天气")]);
-        assert_eq!(fired, Some((600, "删除".to_owned())));
+        let (shown, fired) = run(&mut g, &[(0, "翻译成英文"), (1_000, "翻译成英文今天天气")]);
+        assert_eq!(fired, Some((600, "翻译成英文".to_owned())));
         assert_eq!(shown[1], Partial::Type("今天天气".into()));
         assert_eq!(
-            g.finished("删除，今天天气很好。", true),
+            g.finished("翻译成英文，今天天气很好。", false),
             Finish::Text("今天天气很好。".into())
         );
     }
@@ -303,10 +350,7 @@ mod tests {
     // 2026-11-23 微信：单独说「翻译成英文」，定稿变成「Translate into English.」
     // 2026-11-24 豆包：单独说的指令被吞，中间结果最后变成空的、定稿也是空的
     #[test]
-    fn a_final_that_lost_or_rewrote_the_command_word_still_runs_the_command() {
-        let mut g = gate();
-        g.voice(1_500);
-        run(&mut g, &[(0, "翻译成英文")]);
+    fn rewritten_translation_runs_but_a_lost_delete_does_not() {
         // 没等到停够定稿就来了
         let mut g = gate();
         g.voice(1_500);
@@ -320,7 +364,7 @@ mod tests {
         g.voice(1_500);
         assert_eq!(g.partial("删除", true, true, start), Partial::Hold);
         assert_eq!(g.partial("", false, false, start), Partial::Hold);
-        assert_eq!(g.finished("", false), Finish::Command("删除".into()));
+        assert_eq!(g.finished("", false), Finish::Text(String::new()));
     }
 
     #[test]
@@ -345,6 +389,82 @@ mod tests {
         // 停够了再单独说：算指令
         g.voice(1_100);
         let (_, fired) = run(&mut g, &[(0, "删除")]);
-        assert_eq!(fired, Some((600, "删除".to_owned())));
+        assert_eq!(fired, None);
+        assert_eq!(g.finished("删除", true), Finish::Command("删除".into()));
+    }
+
+    #[test]
+    fn revisions_never_execute_a_dangerous_partial() {
+        for word in ["删除", "全部删除", "发送"] {
+            let mut g = gate();
+            let (_, fired) = run(&mut g, &[(0, word)]);
+            let final_action = g.finished("普通文字", false);
+            assert_eq!(
+                (fired, final_action),
+                (None, Finish::Text("普通文字".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn translated_revisions_never_type_or_repeat_the_command() {
+        for (word, english) in [
+            ("翻译成英文", "Translate into English."),
+            ("翻译成中文", "Translate to Chinese."),
+        ] {
+            for fired in [false, true] {
+                let mut g = gate();
+                let now = Instant::now();
+                assert_eq!(g.partial(word, true, true, now), Partial::Hold);
+                if fired {
+                    assert_eq!(g.due(now + SETTLE), Some(word.into()));
+                }
+                for revision in ["Trans", "Translate", english] {
+                    assert_eq!(
+                        g.partial(revision, false, false, now + SETTLE),
+                        Partial::Hold
+                    );
+                }
+                assert_eq!(
+                    g.finished(english, false),
+                    if fired {
+                        Finish::Text(String::new())
+                    } else {
+                        Finish::Command(word.into())
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retained_partials_are_text_and_do_not_taint_next_final() {
+        for word in ["删除。", "全部删除", "发送"] {
+            let mut g = gate();
+            g.unconfirmed();
+            assert_eq!(g.finished(word, true), Finish::Text(word.into()));
+            assert_eq!(g.finished(word, true), Finish::Command(word.into()));
+        }
+    }
+
+    #[test]
+    fn echo_with_continuation_keeps_only_the_continuation() {
+        for fired in [false, true] {
+            let mut g = gate();
+            let now = Instant::now();
+            g.partial("翻译成英文", true, true, now);
+            if fired {
+                g.due(now + SETTLE);
+            }
+            let revision = "Translate into English. 后面的正文";
+            assert_eq!(
+                g.partial(revision, false, false, now),
+                Partial::Type("后面的正文".into())
+            );
+            assert_eq!(
+                g.finished(revision, false),
+                Finish::Text("后面的正文".into())
+            );
+        }
     }
 }
