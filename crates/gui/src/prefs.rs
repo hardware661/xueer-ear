@@ -17,6 +17,7 @@ pub const OPEN_TRANSLATE_KEYS: usize = 1105;
 pub const COPY_DIAGNOSTICS: usize = 1106;
 pub const ADD_SNIPPET: usize = 1107;
 pub const OPEN_SNIPPETS: usize = 1108;
+pub const CLEAR_HISTORY: usize = 1109;
 const BASE: usize = 1110;
 const KEY_BASE: usize = 1200;
 const HISTORY_BASE: usize = 1300;
@@ -350,7 +351,11 @@ pub fn history_label(text: &str) -> String {
     flat.chars().take(MAX - 1).chain(Some('…')).collect()
 }
 
-/// 「历史」菜单：最近说过的话（最新在上，点一句就复制）、打开全部记录；最下面是记不记、留几天
+fn clear_history_choice() -> Choice {
+    (CLEAR_HISTORY, "清空听写记录…".to_owned(), false)
+}
+
+/// 「历史」菜单：最近说过的话（最新在上，点一句就复制）、打开全部记录；下方是记录开关、保留天数和清空入口
 pub fn history_choices(texts: &[String], s: &Settings) -> Vec<Choice> {
     let mut out = Vec::new();
     if s.history_enabled {
@@ -376,6 +381,8 @@ pub fn history_choices(texts: &[String], s: &Settings) -> Vec<Choice> {
             s.history_enabled && s.history_keep_days == *days,
         )
     }));
+    out.push(separator());
+    out.push(clear_history_choice());
     out
 }
 
@@ -470,6 +477,7 @@ pub fn tray_choices(
         ));
     }
     out.push(separator());
+    out.push(clear_history_choice());
     out.push((exit, "退出".to_owned(), false));
     out
 }
@@ -782,6 +790,21 @@ mod tests {
     }
 
     #[test]
+    fn clear_history_is_available_without_reenabling_or_copying() {
+        for enabled in [true, false] {
+            let settings = Settings {
+                history_enabled: enabled,
+                ..Settings::default()
+            };
+            let texts = vec!["sample".to_owned()];
+            let menu = history_choices(&texts, &settings);
+            let id = find(&menu, "清空听写记录…").0;
+            assert!(history_setting(&settings, id).is_none());
+            assert!(history_pick(&texts, id).is_none());
+        }
+    }
+
+    #[test]
     fn history_days_and_off_live_in_the_history_menu() {
         let s = Settings::default();
         let c = history_choices(&[], &s);
@@ -792,7 +815,7 @@ mod tests {
         assert!(next.history_enabled);
         let off = history_setting(&s, HISTORY_SWITCH).unwrap();
         assert!(!off.history_enabled);
-        // 关了以后菜单里只剩开关和天数，选个天数就重新打开
+        // 关了以后菜单里保留开关、天数和清空入口，选个天数就重新打开
         let c = history_choices(&[], &off);
         assert_eq!(c[0], (HISTORY_SWITCH, "记录历史".to_owned(), false));
         assert!(c.iter().all(|(_, _, on)| !on));
@@ -1068,7 +1091,10 @@ mod tests {
         );
         assert_eq!(c[1].1, "");
         let names: Vec<&str> = c.iter().map(|(_, t, _)| t.as_str()).collect();
-        assert_eq!(names[2..], ["打开控制面板", "暂停雪耳", "", "退出"]);
+        assert_eq!(
+            names[2..],
+            ["打开控制面板", "暂停雪耳", "", "清空听写记录…", "退出"]
+        );
         // 没开时：开启雪耳；正在切换时不给开关
         let off = tray_choices("未开启", 0xA5, false, false, 1, 2, 3);
         assert_eq!(off[0].1, "未开启");

@@ -98,3 +98,39 @@ fn damaged_utf8_does_not_hide_other_entries() {
     history.append(&entry(5, "still readable")).unwrap();
     assert_eq!(history.recent(1).unwrap(), [entry(5, "still readable")]);
 }
+
+#[test]
+fn clear_even_when_disabled_removes_prune_residue_and_allows_new_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+    let tmp = path.with_extension("jsonl.tmp");
+    let other = dir.path().join("hotwords.txt");
+    std::fs::write(&other, "keep").unwrap();
+    let h = History::new(path.clone(), Settings::default());
+    h.append(&entry(1, "old")).unwrap();
+    std::fs::write(&tmp, b"partial").unwrap();
+    let off = History::new(
+        path.clone(),
+        Settings {
+            enabled: false,
+            keep_days: 7,
+        },
+    );
+    off.clear().unwrap();
+    assert!(!path.exists() && !tmp.exists());
+    off.clear().unwrap();
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+    h.append(&entry(2, "new")).unwrap();
+    assert_eq!(h.recent(10).unwrap(), [entry(2, "new")]);
+}
+
+#[test]
+fn clear_reports_unremovable_residue_without_deleting_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let history = History::new(path, Settings::default());
+    assert!(history.clear().is_err());
+    assert!(tmp.is_dir());
+}

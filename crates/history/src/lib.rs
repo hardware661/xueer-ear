@@ -44,6 +44,33 @@ impl History {
         Self { path, settings }
     }
 
+    // GUI 和听写进程各持一个 History。锁独立文件，避免 prune 替换文件后锁失效。
+    fn write_lock(&self) -> io::Result<File> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.path.with_extension("jsonl.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    /// 不读正文，不受记录开关影响；同时清掉上次清理异常中断留下的副本。
+    pub fn clear(&self) -> io::Result<()> {
+        let _lock = match self.write_lock() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        for path in [&self.path, &self.path.with_extension("jsonl.tmp")] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
     /// 追加一句；关闭时什么都不写。
     pub fn append(&self, entry: &Entry) -> io::Result<()> {
         if !self.settings.enabled {
@@ -52,6 +79,7 @@ impl History {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
+        let _lock = self.write_lock()?;
         let mut line = serde_json::to_string(entry)?;
         line.push('\n');
         OpenOptions::new()
@@ -74,6 +102,10 @@ impl History {
 
     /// 删掉比 keep_days 更早的记录，返回删了几条。先写临时文件再替换，中途失败原文件不受影响。
     pub fn prune(&self, now_ms: u64) -> io::Result<usize> {
+        let _lock = match self.write_lock() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
         let all = self.read_all()?;
         let cutoff = now_ms.saturating_sub(u64::from(self.settings.keep_days) * DAY_MS);
         let keep: Vec<&Entry> = all.iter().filter(|e| e.at_ms >= cutoff).collect();

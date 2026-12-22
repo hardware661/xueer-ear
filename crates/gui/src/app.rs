@@ -1368,6 +1368,7 @@ impl App {
     unsafe fn action(&mut self, id: usize) {
         match id {
             OPEN => self.show(),
+            crate::prefs::CLEAR_HISTORY => self.clear_history(),
             START if !self.installed => self.begin(Action::Start),
             STOP if self.installed => self.begin(Action::Stop),
             TOGGLE => self.begin(if self.installed {
@@ -1673,6 +1674,35 @@ impl App {
         }
     }
 
+    // 托盘入口不经过历史列表，清理前无需展示任何听写内容。
+    unsafe fn clear_history(&self) {
+        let question = "清空本机全部听写记录？此操作无法撤销。\n\n不会更改记录开关，也不会清除剪贴板、热词或其他应用中的文字。\n正在听写的内容可能在清空后保存。";
+        if MessageBoxW(
+            self.hwnd,
+            wide(question).as_ptr(),
+            wide(APP_NAME).as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return;
+        }
+        let result = data_dir().and_then(|dir| {
+            xueer_ear_history::History::new(dir.join("history.jsonl"), Default::default())
+                .clear()
+                .map_err(|_| "未能全部清空，请检查文件占用和写入权限后重试。".to_owned())
+        });
+        let (message, icon) = match result {
+            Ok(()) => ("本机听写记录已清空。".to_owned(), MB_ICONINFORMATION),
+            Err(error) => (error, MB_ICONERROR),
+        };
+        MessageBoxW(
+            self.hwnd,
+            wide(&message).as_ptr(),
+            wide(APP_NAME).as_ptr(),
+            MB_OK | icon,
+        );
+    }
+
     /// 历史：列最近说过的几句，点一句就复制；也能用记事本打开全部。
     unsafe fn history_menu(&mut self) {
         let texts = if self.settings.history_enabled {
@@ -1684,6 +1714,11 @@ impl App {
             LABEL_HISTORY_VALUE,
             &crate::prefs::history_choices(&texts, &self.settings),
         );
+        if selected == crate::prefs::CLEAR_HISTORY {
+            drop(texts);
+            self.clear_history();
+            return;
+        }
         if let Some(candidate) = crate::prefs::history_setting(&self.settings, selected) {
             self.apply(candidate);
             return;
