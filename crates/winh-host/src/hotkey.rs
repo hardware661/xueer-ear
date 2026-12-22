@@ -393,9 +393,9 @@ fn record(
                 waited_ms,
             } => {
                 status.channel(name);
-                if fallback {
+                if fallback && !release.load(Ordering::Acquire) {
                     panel.listening_notice(&format!(
-                        "{}没连上，这句改用{}",
+                        "{}暂不可用或较慢，这句改用{}",
                         channel_name(other_channel(name)),
                         channel_name(name)
                     ));
@@ -406,7 +406,16 @@ fn record(
             // 停顿只是一句说完（定稿上屏），不结束：一直听到主人再点一下、点面板、Esc，
             // 或者超过「最长听写时间」（主人 2026-11-15：说着说着停顿一下就断了，要能一直说）
             // 蓝麦克风=在听；识别出新字的那一阵子显示波浪（只认真的出字，咳嗽、敲桌子不算）
+            Event::Activity("no_result") => {
+                if !release.load(Ordering::Acquire) {
+                    panel.listening_notice("两个通道都没有识别出文字，请再说一次");
+                }
+            }
             Event::Activity(phase) => {
+                if phase == "connecting" {
+                    opening.speech = Some(round_began.elapsed());
+                }
+
                 // 一句说完（paused）后其实还在接着听，控制面板上照样显示「聆听中」
                 status.phase(if phase == "paused" { "armed" } else { phase });
                 if phase == "paused" {
@@ -593,13 +602,14 @@ fn record(
 #[derive(Default)]
 struct Opening {
     microphone: Option<Duration>,
+    speech: Option<Duration>,
     channel: Option<(&'static str, u32)>,
     logged: bool,
 }
 
 impl Opening {
     fn connected(&mut self, name: &'static str, waited_ms: u32) {
-        if self.channel.is_none() {
+        if !self.logged {
             self.channel = Some((name, waited_ms));
         } else if waited_ms > 800 {
             println!("这句开口后 {waited_ms} ms 才连上{}", channel_name(name));
@@ -607,6 +617,12 @@ impl Opening {
     }
 
     fn first_text(&mut self, since_press: Duration) {
+        if let Some(start) = self.speech.take() {
+            println!(
+                "识别首字 vad_to_text_ms={}",
+                since_press.saturating_sub(start).as_millis()
+            );
+        }
         if self.logged {
             return;
         }

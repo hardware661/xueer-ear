@@ -11,14 +11,13 @@ use crate::{
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use xueer_ear_protocol::transcript::SpeechEvent;
 
 pub(super) struct Turn {
     session: Session,
-    last_text: String,
-    final_result: bool,
+    pub(super) final_result: bool,
 }
 
 fn now_ms() -> u64 {
@@ -45,7 +44,6 @@ impl Turn {
         match Session::start(&device, now_ms(), context, &cancelled) {
             Ok(session) => Ok(Some(Self {
                 session,
-                last_text: String::new(),
                 final_result: false,
             })),
             Err(_) if cancelled() => Ok(None),
@@ -72,6 +70,9 @@ impl Turn {
         counts: &mut Counts,
         output: &mut impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
+        if self.final_result {
+            return Ok(());
+        }
         let update = match self.session.poll() {
             Ok(update) => update,
             Err(error) => {
@@ -88,7 +89,9 @@ impl Turn {
         }
         match update {
             Update::Text(text) => {
-                self.last_text.clone_from(&text);
+                if text.trim().is_empty() {
+                    return Ok(());
+                }
                 counts.partials += 1;
                 output(Event::Speech(SpeechEvent {
                     text,
@@ -97,11 +100,6 @@ impl Turn {
             }
             Update::Finished => {
                 self.final_result = true;
-                counts.finals += 1;
-                output(Event::Speech(SpeechEvent {
-                    text: self.session.text(),
-                    final_result: true,
-                }))?;
             }
         }
         Ok(())
@@ -118,9 +116,7 @@ impl Turn {
         }
         if !self.final_result {
             self.session.finish_audio()?;
-            // 豆包说完后会把整段再认一遍（实测 6 秒的话 0.35 秒回来）；长句多给一点，最多再加 10 秒
-            let extra = Duration::from_millis((self.session.frames() * 5).min(10_000));
-            let deadline = Instant::now() + Duration::from_secs(4) + extra;
+            let deadline = Instant::now() + crate::recognition::budget(self.session.frames());
             while !self.final_result && Instant::now() < deadline && !stop.load(Ordering::Acquire) {
                 self.poll(stop, counts, output)?;
             }
@@ -128,14 +124,8 @@ impl Turn {
         if stop.load(Ordering::Acquire) {
             return Ok(String::new());
         }
-        if !self.final_result && !self.last_text.is_empty() {
-            eprintln!("本地收句：等待豆包最终结果超时");
-            counts.finals += 1;
-            output(Event::Speech(SpeechEvent {
-                text: self.last_text.clone(),
-                final_result: true,
-            }))?;
-            return Ok(std::mem::take(&mut self.last_text));
+        if !self.final_result {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
         }
         Ok(self.session.text())
     }

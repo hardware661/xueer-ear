@@ -29,6 +29,28 @@ pub enum Update {
     Finished,
 }
 
+// 同包的末次修订先写入全文，再报告结束；不能因文字变化漏掉结束标志。
+fn apply_packet(transcript: &mut Transcript, result: &str, finished: bool) -> Option<Update> {
+    let changed = if result.is_empty() {
+        None
+    } else {
+        transcript.update(result)
+    };
+    if finished {
+        Some(Update::Finished)
+    } else {
+        changed.map(Update::Text)
+    }
+}
+
+#[test]
+fn final_packet_also_updates_text() {
+    let mut t = Transcript::default();
+    let result = r#"{"results":[{"text":"合成测试"}]}"#;
+    assert_eq!(apply_packet(&mut t, result, true), Some(Update::Finished));
+    assert_eq!(t.text(), "合成测试");
+}
+
 impl Session {
     /// `context` 是热词提示（`doubao::context`），没有就传 None
     pub fn start(
@@ -119,16 +141,15 @@ impl Session {
                 rejected: self.transcript.text().is_empty(),
             }));
         }
-        if !response.result.is_empty()
-            && let Some(text) = self.transcript.update(&response.result)
-        {
-            return Ok(Some(Update::Text(text)));
-        }
-        if response.event == "SessionFinished" {
+        let update = apply_packet(
+            &mut self.transcript,
+            &response.result,
+            response.event == "SessionFinished",
+        );
+        if update == Some(Update::Finished) {
             self.finished = true;
-            return Ok(Some(Update::Finished));
         }
-        Ok(None)
+        Ok(update)
     }
 
     pub fn text(&self) -> String {

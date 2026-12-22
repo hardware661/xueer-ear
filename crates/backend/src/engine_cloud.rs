@@ -1,12 +1,9 @@
-//! 一轮听写的云端识别：按句（本地断句出来的一段）连一次云端。设置里选主通道（豆包或微信），另一家是备用：
-//! 每句先连主通道，1.5 秒还没连好就同时连备用，谁先好用谁；主通道出错、被拒或中途断了，这句录好的音整句
-//! 改发备用；这一轮主通道连着失败 3 次，剩下的话都走备用，下一轮再试主通道。
-//! 为了一开口就有字，开麦后、每句说完后都在后台先把下一句要用的连好；豆包的会话空等 15 秒还能用、
-//! 30 秒就被服务端断了，所以预先连好的超过 10 秒没用上就重连。
+//! 每句预连优先通道，慢时两家竞速。进程内连续失败短暂降级，备用失败仍能反向恢复。
+//! 定稿只在 Audio::End 发一次；临时结果已上屏时不因收句超时重复输入。
 use super::{Audio, Capture, Counts, Event, Source, doubao_turn, wetype};
 use crate::{
-    Result,
-    race::{self, Won},
+    Result, race,
+    recognition::{Decision, Health, decision},
     replay::Replay,
     settings::Engine,
 };
@@ -21,11 +18,11 @@ use std::{
 };
 
 /// 主通道多久没连好就同时连备用
-const PATIENCE: Duration = Duration::from_millis(1500);
+const PATIENCE: Duration = Duration::from_millis(650);
 /// 预先连好的放多久就不用了
 const WARM_MAX_AGE: Duration = Duration::from_secs(10);
-/// 这一轮主通道连着失败几次后不再试
-const GIVE_UP: u32 = 3;
+static HEALTH: std::sync::LazyLock<std::sync::Mutex<[Health; 2]>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// 两家云端
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +32,11 @@ enum Kind {
 }
 
 impl Kind {
+    fn record(self, success: bool) {
+        HEALTH.lock().unwrap_or_else(|e| e.into_inner())[self as usize]
+            .record(success, Instant::now());
+    }
+
     fn of(engine: Engine) -> Self {
         match engine {
             Engine::Doubao => Self::Doubao,
@@ -85,6 +87,13 @@ enum Turn {
 }
 
 impl Turn {
+    fn finished(&self) -> bool {
+        match self {
+            Self::Doubao(t) => t.final_result,
+            Self::WeType(t) => t.final_result,
+        }
+    }
+
     fn upload(&mut self, chunk: &[u8]) -> Result<()> {
         match self {
             Self::Doubao(turn) => turn.upload(chunk),
@@ -127,8 +136,6 @@ impl Turn {
 /// 这一轮走哪家
 struct Channel {
     primary: Kind,
-    /// 主通道连着失败的次数（主通道好好说完一句就清零）
-    failures: u32,
     /// 带给豆包的热词提示（这一轮开始时读一次）
     context: Option<String>,
     /// 后台预先在连的下一句：哪家、什么时候开始连的
@@ -139,18 +146,18 @@ impl Channel {
     fn new(engine: Engine, context: Option<String>) -> Self {
         Self {
             primary: Kind::of(engine),
-            failures: 0,
             context,
             warm: None,
         }
     }
 
-    /// 这一句先连哪家：主通道这一轮失败太多次就直接用备用
     fn first(&self) -> Kind {
-        if self.failures < GIVE_UP {
-            self.primary
-        } else {
+        let h = HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if h[self.primary as usize].cooling(now) && !h[self.primary.other() as usize].cooling(now) {
             self.primary.other()
+        } else {
+            self.primary
         }
     }
 
@@ -179,32 +186,21 @@ impl Channel {
             _ => kind.spawn(stop, &self.context),
         };
         let cancelled = || stop.load(Ordering::Acquire);
-        let won = if kind == self.primary {
-            let (backup, context) = (kind.other(), &self.context);
-            race::first_ready(
-                pending,
-                || backup.spawn(stop, context),
-                PATIENCE,
-                &cancelled,
-            )?
-        } else {
-            race::wait(pending, &cancelled)?.map(|turn| Won {
-                side: race::Side::Primary,
-                turn,
-                primary_miss: None,
-            })
-        };
-        let Some(won) = won else {
-            return Ok(None);
-        };
+        let won = race::first_ready(
+            pending,
+            || kind.other().spawn(stop, &self.context),
+            PATIENCE,
+            &cancelled,
+        )
+        .inspect_err(|_| {
+            kind.record(false);
+            kind.other().record(false);
+        })?;
+        let Some(won) = won else { return Ok(None) };
         let used = won.turn.kind();
-        if let Some(reason) = &won.primary_miss {
-            self.failures += 1;
-            eprintln!(
-                "{}没连上，这句改用{}：{reason}",
-                self.primary.chinese(),
-                used.chinese()
-            );
+        if won.primary_miss.is_some() {
+            kind.record(false);
+            eprintln!("连接降级：{} → {}", kind.chinese(), used.chinese());
         }
         output(Event::Channel {
             name: used.name(),
@@ -213,35 +209,9 @@ impl Channel {
         })?;
         Ok(Some(won.turn))
     }
-
-    /// 这一句用 `from` 出错了：换哪家重发（主通道出的错换备用；备用出的错换回主通道，主通道已放弃就还用备用）
-    fn retry_with(&mut self, from: Kind, error: &dyn std::error::Error) -> Kind {
-        let to = if from == self.primary || self.failures < GIVE_UP {
-            from.other()
-        } else {
-            from
-        };
-        if from == self.primary {
-            self.failures += 1;
-        }
-        eprintln!(
-            "{}出错，这句改用{}重发：{error}",
-            from.chinese(),
-            to.chinese()
-        );
-        to
-    }
-
-    /// 主通道好好说完了一句
-    fn succeeded(&mut self, kind: Kind) {
-        if kind == self.primary {
-            self.failures = 0;
-        }
-    }
 }
 
-/// 这一句的连接出错了：还没重试过就换一家（见 `Channel::retry_with`）连上，并把这句已经录的音重发一遍；
-/// 重试过了就把原错往外抛。重连前发一个 `reconnecting` 活动事件，让面板能显示出来。
+/// 断线只重放一次。已经显示的临时稿由同一句的定稿修订。
 fn reconnect(
     stop: &AtomicBool,
     channel: &mut Channel,
@@ -250,18 +220,38 @@ fn reconnect(
     error: Box<dyn std::error::Error + Send + Sync>,
     output: &mut impl FnMut(Event) -> Result<()>,
 ) -> Result<Option<Turn>> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    from.record(false);
     if replay.retried() {
         return Err(error);
     }
-    let to = channel.retry_with(from, &*error);
+    let to = from.other();
+    eprintln!("重发：{} → {}", from.chinese(), to.chinese());
     output(Event::Activity("reconnecting"))?;
     let began = Instant::now();
     let context = channel.context.clone();
-    let turn = replay.recover(
-        error,
-        || to.connect(stop, context.as_deref()),
-        |turn, chunk| turn.upload(chunk),
-    )?;
+    let turn = replay
+        .recover(
+            error,
+            || to.connect(stop, context.as_deref()),
+            |turn, chunk| {
+                if stop.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    turn.upload(chunk)
+                }
+            },
+        )
+        .inspect_err(|_| {
+            if !stop.load(Ordering::Acquire) {
+                to.record(false);
+            }
+        })?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
     if let Some(turn) = turn.as_ref() {
         output(Event::Channel {
             name: turn.kind().name(),
@@ -271,6 +261,124 @@ fn reconnect(
         output(Event::Activity("recognizing"))?;
     }
     Ok(turn)
+}
+
+fn retry_tail(
+    stop: &AtomicBool,
+    channel: &Channel,
+    replay: &mut Replay,
+    from: Kind,
+    output: &mut impl FnMut(Event) -> Result<()>,
+) -> Result<String> {
+    let Some(chunks) = replay.take_for_retry() else {
+        output(Event::Activity("no_result"))?;
+        return Ok(String::new());
+    };
+    let to = from.other();
+    output(Event::Activity("reconnecting"))?;
+    let retry_start = Instant::now();
+    let context = channel.context.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_stop = cancelled.clone();
+    // DNS、握手、重发、收尾共用一个期限。后台不持有上屏回调，迟到无法二次输入。
+    let pending = race::spawn(move || {
+        let Some(mut retry) = to.connect(&worker_stop, context.as_deref())? else {
+            return Ok(None);
+        };
+        for chunk in chunks {
+            if worker_stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            retry.upload(&chunk)?;
+        }
+        let mut partial = String::new();
+        let final_text = retry.finish(&worker_stop, &mut Counts::default(), &mut |event| {
+            if let Event::Speech(s) = event {
+                partial = s.text;
+            }
+            Ok(())
+        });
+        let final_text = final_text.unwrap_or_default();
+        let confirmed = !final_text.trim().is_empty();
+        Ok(Some((
+            if confirmed { final_text } else { partial },
+            confirmed,
+        )))
+    });
+    let retry = wait_tail(
+        pending,
+        stop,
+        &cancelled,
+        retry_start,
+        Duration::from_secs(4),
+    );
+    if stop.load(Ordering::Acquire) {
+        return Ok(String::new());
+    }
+    let (recovered, confirmed) = retry.ok().flatten().unwrap_or_default();
+    to.record(confirmed);
+    eprintln!(
+        "收句重试 channel={} elapsed_ms={} confirmed={} empty={}",
+        to.name(),
+        retry_start.elapsed().as_millis(),
+        confirmed,
+        recovered.is_empty()
+    );
+    if recovered.is_empty() {
+        output(Event::Activity("no_result"))?;
+    } else {
+        output(Event::Channel {
+            name: to.name(),
+            fallback: to != channel.primary,
+            waited_ms: retry_start.elapsed().as_millis() as u32,
+        })?;
+    }
+    Ok(recovered)
+}
+
+fn wait_tail<T>(
+    pending: race::Pending<T>,
+    stop: &AtomicBool,
+    cancelled: &AtomicBool,
+    start: Instant,
+    limit: Duration,
+) -> Result<Option<T>> {
+    let result = race::wait(pending, &|| {
+        stop.load(Ordering::Acquire) || start.elapsed() >= limit
+    });
+    cancelled.store(true, Ordering::Release);
+    if stop.load(Ordering::Acquire) || start.elapsed() >= limit {
+        Ok(None)
+    } else {
+        result
+    }
+}
+
+#[test]
+fn silent_retry_times_out_and_rejects_late_text() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = AtomicBool::new(false);
+    let result = wait_tail(
+        rx,
+        &AtomicBool::new(false),
+        &cancel,
+        Instant::now(),
+        Duration::from_millis(5),
+    )
+    .unwrap();
+    assert!(result.is_none());
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(tx.send(Ok(Some("迟到"))).is_err());
+}
+
+fn split_tail(audio: Vec<u8>) -> [Audio; 3] {
+    [Audio::End, Audio::Start, Audio::Chunk(audio)]
+}
+
+#[test]
+fn early_final_keeps_next_chunk_once() {
+    let events = split_tail(vec![1, 2, 3]);
+    assert!(matches!(&events,[Audio::End,Audio::Start,Audio::Chunk(bytes)] if bytes==&[1,2,3]));
 }
 
 /// 主人的热词（数据目录里的热词表，按现在的设置要不要带自带表）；读不到就没有提示
@@ -297,8 +405,18 @@ pub fn run(
     let mut last_report = Instant::now();
     // 当前这句已上传的音频留底：连接断了重连后整句重发，每句只重试一次
     let mut replay = Replay::default();
+    let mut visible = String::new();
+    let mut hide_replay = false;
+    let mut first_upload = None;
+
+    // 云端提前结束时，先提交这一段，再把新音频作为下一段；不能向已经结束的会话上传。
+    let mut pending = std::collections::VecDeque::new();
     loop {
-        match capture.input.try_recv() {
+        let event = pending
+            .pop_front()
+            .map(Ok)
+            .unwrap_or_else(|| capture.input.try_recv());
+        match event {
             Ok(Audio::Ready(device)) => {
                 ready = true;
                 if let Some(device) = device {
@@ -320,13 +438,11 @@ pub fn run(
                 if !stop.load(Ordering::Acquire) {
                     output(Event::Activity("connecting"))?;
                     replay = Replay::default();
-                    let started = match channel.start(&stop, &mut output) {
-                        Ok(started) => started,
-                        Err(error) => {
-                            let first = channel.first();
-                            reconnect(&stop, &mut channel, &mut replay, first, error, &mut output)?
-                        }
-                    };
+                    visible.clear();
+                    first_upload = None;
+                    hide_replay = false;
+                    // start 已经竞速过两家；不能把面板输出错误当作网络故障重试。
+                    let started = channel.start(&stop, &mut output)?;
                     if !stop.load(Ordering::Acquire) {
                         turn = started;
                         output(Event::Activity("recognizing"))?;
@@ -335,11 +451,17 @@ pub fn run(
             }
             Ok(Audio::Chunk(audio)) => {
                 if !stop.load(Ordering::Acquire) {
+                    if turn.as_ref().is_some_and(Turn::finished) {
+                        pending.extend(split_tail(audio));
+                        continue;
+                    }
                     replay.push(&audio);
                     if let Some(current) = turn.as_mut() {
+                        first_upload.get_or_insert_with(Instant::now);
                         if let Err(error) = current.upload(&audio) {
                             // replay 里已经含这一块，重连时会一起重发
                             let from = current.kind();
+                            hide_replay = !visible.is_empty();
                             turn = reconnect(
                                 &stop,
                                 &mut channel,
@@ -355,30 +477,77 @@ pub fn run(
             }
             Ok(Audio::End) => {
                 if let Some(ended) = turn.take() {
-                    // 收句等最终结果时断线（最容易超时的几秒）：和说话中途断线一样，重连、整句重发、再收一次（审查 R8）
-                    let from = ended.kind();
-                    let mut sink_failed = false;
-                    let finished = ended.finish(&stop, &mut counts, &mut |event| {
-                        output(event).inspect_err(|_| sink_failed = true)
-                    });
-                    let part = match finished {
-                        Ok(part) => {
-                            channel.succeeded(from);
-                            part
+                    let began = Instant::now();
+                    let part = 'finish: {
+                        let from = ended.kind();
+                        let mut sink_failed = false;
+                        let result = ended.finish(&stop, &mut counts, &mut |event| {
+                            if hide_replay {
+                                return Ok(());
+                            }
+                            if let Event::Speech(s) = &event {
+                                visible.clone_from(&s.text);
+                            }
+                            output(event).inspect_err(|_| sink_failed = true)
+                        });
+                        if sink_failed {
+                            return result;
                         }
-                        Err(error) if sink_failed => return Err(error),
-                        Err(error) => match reconnect(
-                            &stop,
-                            &mut channel,
-                            &mut replay,
-                            from,
-                            error,
-                            &mut output,
-                        )? {
-                            Some(again) => again.finish(&stop, &mut counts, &mut output)?,
-                            None => String::new(),
-                        },
+                        if stop.load(Ordering::Acquire) {
+                            break 'finish String::new();
+                        }
+                        let outcome = match &result {
+                            Ok(s) if s.trim().is_empty() => "empty",
+                            Ok(_) => "final",
+                            Err(e)
+                                if e.downcast_ref::<std::io::Error>()
+                                    .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
+                            {
+                                "timeout"
+                            }
+                            Err(_) => "error",
+                        };
+                        let action = decision(
+                            result.as_deref().unwrap_or_default(),
+                            &visible,
+                            result.is_err(),
+                        );
+                        eprintln!(
+                            "收句 channel={} elapsed_ms={} outcome={} replay={} action={:?}",
+                            from.name(),
+                            began.elapsed().as_millis(),
+                            outcome,
+                            replay.retried(),
+                            action
+                        );
+                        match action {
+                            Decision::Accept => {
+                                from.record(true);
+                                break 'finish result?;
+                            }
+                            Decision::Keep => {
+                                from.record(false);
+                                break 'finish std::mem::take(&mut visible);
+                            }
+                            Decision::Retry => {
+                                from.record(false);
+                                break 'finish retry_tail(
+                                    &stop,
+                                    &channel,
+                                    &mut replay,
+                                    from,
+                                    &mut output,
+                                )?;
+                            }
+                        }
                     };
+                    if !part.is_empty() && !stop.load(Ordering::Acquire) {
+                        counts.finals += 1;
+                        output(Event::Speech(super::SpeechEvent {
+                            text: part.clone(),
+                            final_result: true,
+                        }))?;
+                    }
                     if text.len() + part.len() > (1 << 20) {
                         return Err("dictation text exceeds limit".into());
                     }
@@ -396,6 +565,9 @@ pub fn run(
                 break;
             }
             Err(TryRecvError::Empty) => {
+                if turn.as_ref().is_some_and(Turn::finished) {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 if turn.is_none() {
                     if ready {
                         // 预先连好的放太久了就换个新的
@@ -410,13 +582,31 @@ pub fn run(
                 // 只有连接层的错才重连；output 回调（上屏）出的错照常往外抛
                 let mut sink_failed = false;
                 let polled = current.poll(&stop, &mut counts, &mut |event| {
+                    if hide_replay {
+                        return Ok(());
+                    }
+                    if let Event::Speech(s) = &event {
+                        visible.clone_from(&s.text);
+                    }
                     output(event).inspect_err(|_| sink_failed = true)
+                });
+                let polled = polled.and_then(|_| {
+                    if first_upload.is_some_and(|start| {
+                        crate::recognition::stalled(start.elapsed(), &visible, replay.retried())
+                    }) && !current.finished()
+                    {
+                        eprintln!("首字等待超时 channel={}", current.kind().name());
+                        Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+                    } else {
+                        Ok(())
+                    }
                 });
                 if let Err(error) = polled {
                     if sink_failed {
                         return Err(error);
                     }
                     let from = current.kind();
+                    hide_replay = !visible.is_empty();
                     turn = reconnect(&stop, &mut channel, &mut replay, from, error, &mut output)?;
                 }
             }

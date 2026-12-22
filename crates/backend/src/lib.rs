@@ -9,6 +9,8 @@ pub mod https;
 pub mod net;
 pub mod postprocess;
 pub mod race;
+#[cfg(any(windows, test))]
+mod recognition;
 pub mod replay;
 #[cfg(windows)]
 pub mod runtime_account;

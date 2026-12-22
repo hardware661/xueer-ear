@@ -496,6 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_final_replaces_partial_once_even_after_enter() {
+        for sent in [false, true] {
+            let mut live = Live::new(false);
+            let mut doc = String::new();
+            type_into(&mut doc, &live.partial("测试"));
+            if sent {
+                live.user_sent();
+            }
+            let tail = live.unsent("测试完成");
+            type_into(&mut doc, &live.finalize(Output::Text(tail)));
+            assert_eq!(doc, "测试完成");
+        }
+    }
+
+    #[test]
     fn live_partials_revise_only_the_tail() {
         let t0 = std::time::Instant::now();
         let ms = |n| t0 + std::time::Duration::from_millis(n);

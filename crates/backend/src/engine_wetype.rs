@@ -13,7 +13,7 @@ pub(super) struct Turn {
     sequence: u32,
     audio_bytes: u64,
     last_text: String,
-    final_result: bool,
+    pub(super) final_result: bool,
 }
 
 impl Turn {
@@ -93,6 +93,9 @@ impl Turn {
         counts: &mut Counts,
         output: &mut impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
+        if self.final_result {
+            return Ok(());
+        }
         let Some(response) = self.client.poll()? else {
             return Ok(());
         };
@@ -106,17 +109,15 @@ impl Turn {
         }
         let text = response.polished_text.unwrap_or(response.raw_text);
         let final_result = response.is_final();
-        if text != self.last_text || final_result {
+        self.final_result = final_result;
+        if final_result {
             self.last_text = text.into();
-            self.final_result = final_result;
-            if final_result {
-                counts.finals += 1;
-            } else {
-                counts.partials += 1;
-            }
+        } else if !text.trim().is_empty() && text != self.last_text {
+            self.last_text = text.into();
+            counts.partials += 1;
             output(Event::Speech(SpeechEvent {
                 text: text.into(),
-                final_result,
+                final_result: false,
             }))?;
         }
         Ok(())
@@ -133,7 +134,7 @@ impl Turn {
         }
         if !self.final_result {
             self.end(true)?;
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = Instant::now() + Duration::from_millis(1800);
             let mut last_end = Instant::now();
             while !self.final_result && Instant::now() < deadline && !stop.load(Ordering::Acquire) {
                 self.poll(stop, counts, output)?;
@@ -148,14 +149,8 @@ impl Turn {
         if stop.load(Ordering::Acquire) {
             return Ok(String::new());
         }
-        if !self.final_result && !self.last_text.is_empty() {
-            eprintln!("本地收句：等待最终结果超时");
-            // Bound finalization without leaving native composition stuck forever.
-            counts.finals += 1;
-            output(Event::Speech(SpeechEvent {
-                text: self.last_text.clone(),
-                final_result: true,
-            }))?;
+        if !self.final_result {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
         }
         Ok(std::mem::take(&mut self.last_text))
     }
