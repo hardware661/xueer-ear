@@ -129,7 +129,7 @@ pub fn diagnostics(
         .filter(|c| options.is_on(*c))
         .count();
     let mut out = format!(
-        "雪耳 {version}\nWindows {windows}\n识别 {}；降噪 {}；调小别的声音 {}\n快捷键 {}；接管 Win+H {}；管理员身份 {}\n语音指令开着 {enabled} 个；指令前停 {} 秒；指令后等 {} 秒；停 {} 秒收句；{} 秒没新字结束；一次最长听 {} 分钟\n后台：{status}\n\n--- service.log 最后 {} 行 ---\n{tail}\n",
+        "雪耳 {version}\nWindows {windows}\n识别 {}；降噪 {}；调小别的声音 {}\n快捷键 {}；接管 Win+H {}；管理员身份 {}\n语音指令开着 {enabled} 个；指令前停 {} 秒；翻译指令后等 {} 秒；停 {} 秒收句；{} 秒没新字结束；一次最长听 {} 分钟\n后台：{status}\n\n--- service.log 最后 {} 行 ---\n{tail}\n",
         match s.engine {
             Engine::Doubao => "豆包为主（微信备用）",
             Engine::Wetype => "微信为主（豆包备用）",
@@ -496,7 +496,7 @@ pub enum CommandPick {
 pub enum Timing {
     /// 指令前要停多久才算单独说
     Pause,
-    /// 说完指令后等多久执行
+    /// 说完翻译指令后等多久执行
     Settle,
     /// 停多久算一句说完
     Silence,
@@ -525,7 +525,7 @@ impl Timing {
     fn label(self, s: &Settings) -> String {
         match self {
             Self::Pause => format!("指令前停 {} 秒…", seconds(s.commands.pause_ms)),
-            Self::Settle => format!("说完指令后等 {} 秒执行…", seconds(s.commands.settle_ms)),
+            Self::Settle => format!("说完翻译指令后等 {} 秒执行…", seconds(s.commands.settle_ms)),
             Self::Silence => format!("停 {} 秒算一句说完…", s.silence_seconds),
             Self::QuietStop => format!("{} 秒没有新字自动结束…", s.quiet_stop_seconds),
             Self::Listen => format!("一次最长听 {} 分钟…", s.max_listen_minutes),
@@ -889,13 +889,13 @@ mod tests {
         let s = Settings::default();
         assert_eq!(command_summary(&s), "开着 4 个");
         let c = command_choices(&s);
-        assert!(find(&c, "删除　删掉输入框里最后一句").1);
+        assert!(find(&c, "删除　撤回末尾一句或一段").1);
         assert!(find(&c, "全部删除　清空整个输入框").1);
         assert!(!find(&c, "发送　按回车").1);
         assert!(find(&c, "翻译成英文　整个输入框翻成英文").1);
         assert!(find(&c, "翻译成中文　整个输入框翻成中文").1);
         find(&c, "指令前停 1 秒…");
-        find(&c, "说完指令后等 0.6 秒执行…");
+        find(&c, "说完翻译指令后等 0.6 秒执行…");
         // 规矩是灰字，点了没反应
         let rules: Vec<_> = c.iter().filter(|(id, _, _)| *id == NOTHING).collect();
         assert_eq!(rules.len(), 1);
@@ -964,7 +964,7 @@ mod tests {
         assert!(
             command_choices(&slower)
                 .iter()
-                .any(|(_, t, _)| t == "说完指令后等 1 秒执行…")
+                .any(|(_, t, _)| t == "说完翻译指令后等 1 秒执行…")
         );
     }
 
@@ -1131,7 +1131,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("语音指令开着 4 个；指令前停 1 秒；指令后等 0.6 秒；停 3 秒收句；10 秒没新字结束；一次最长听 30 分钟"),
+            text.contains("语音指令开着 4 个；指令前停 1 秒；翻译指令后等 0.6 秒；停 3 秒收句；10 秒没新字结束；一次最长听 30 分钟"),
             "{text}"
         );
         assert!(text.contains("后台：聆听中"), "{text}");

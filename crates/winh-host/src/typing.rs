@@ -113,6 +113,11 @@ impl Live {
         self.typist.previous = now.to_string();
     }
 
+    /// 最近一次定稿实际计划输入的整段（含终端补的分隔，不是修订按键的尾巴）。
+    pub fn finalized_segment(&self) -> &str {
+        &self.typist.previous
+    }
+
     /// 屏幕上还没说定的那一截。听写出错时这截字留在屏幕上，调用方把它存进历史。
     pub fn leftover(&self) -> &str {
         self.revision.pending()
@@ -508,6 +513,15 @@ mod tests {
             type_into(&mut doc, &live.finalize(Output::Text(tail)));
             assert_eq!(doc, "测试完成");
         }
+    }
+
+    #[test]
+    fn undo_uses_full_final_even_if_only_the_tail_was_retyped() {
+        let mut live = Live::new(true);
+        live.finalize(Output::Text("今天".into()));
+        live.partial("明天再来");
+        live.finalize(Output::Text("明天再来。".into()));
+        assert_eq!(live.finalized_segment(), "，明天再来。");
     }
 
     #[test]

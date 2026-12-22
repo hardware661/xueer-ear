@@ -6,7 +6,7 @@
 //! - 终端（Windows Terminal）：读屏幕上看得见的字和光标位置，认出 Claude Code、Codex 的输入框那几行。
 //!
 //! 读到之后怎么改（纯逻辑，可在 WSL 测）：
-//! - 删除：光标挪到最后，从末尾往前删到上一个句号、问号、感叹号或换行为止（末尾的空白一起删）；
+//! - 删除：光标挪到最后，按语音段或手打分隔撤回末段（末尾的空白一起删）；
 //! - 全部删除：普通程序全选再退格；终端挪到最后、按字数退格；
 //! - 翻译：普通程序全选再打译文；终端先清空再打（译文里的换行换成空格，终端里回车就是发送）。
 use crate::typing::Key;
@@ -43,25 +43,81 @@ pub struct Change {
     pub after: String,
 }
 
+type Target = Option<(usize, usize)>;
+
+/// 仅在进程内保留最近 32 段的长度和随机指纹，不缓存听写原文。
+#[derive(Default)]
+pub struct Undo {
+    target: Target,
+    hash: std::collections::hash_map::RandomState,
+    segments: std::collections::VecDeque<(usize, u64)>,
+}
+
+impl Undo {
+    pub fn clear(&mut self) {
+        self.segments.clear();
+        self.target = None;
+    }
+
+    pub fn remember(&mut self, target: Target, typed: &str) {
+        use std::hash::BuildHasher;
+        if target != self.target {
+            self.clear();
+        }
+        if target.is_none() || typed.is_empty() {
+            return;
+        }
+        self.target = target;
+        if self.segments.len() == 32 {
+            self.segments.pop_front();
+        }
+        self.segments
+            .push_back((typed.len(), self.hash.hash_one(typed)));
+    }
+
+    pub fn delete(
+        &mut self,
+        target: Target,
+        input: &BoxText,
+        command: VoiceCommand,
+    ) -> Result<Change, String> {
+        use std::hash::BuildHasher;
+        if command == VoiceCommand::DeleteLastSentence
+            && target == self.target
+            && let Some((bytes, hash)) = self.segments.pop_back()
+            && let Some(at) = input.text.len().checked_sub(bytes)
+            && let Some(tail) = input.text.get(at..)
+            && self.hash.hash_one(tail) == hash
+            && input.text.grapheme_indices(true).any(|(i, _)| i == at)
+        {
+            return Ok(input.erase_tail(tail.graphemes(true).count()));
+        }
+        self.clear();
+        input.delete(command)
+    }
+}
+
 impl BoxText {
+    fn erase_tail(&self, count: usize) -> Change {
+        let total = self.text.graphemes(true).count();
+        let after = self.text.graphemes(true).take(total - count).collect();
+        let mut keys = self.to_end();
+        keys.push(Key::Backspace(count));
+        Change { keys, after }
+    }
+
     /// 删除、全部删除：要按的键；框是空的返回原因
     pub fn delete(&self, command: VoiceCommand) -> Result<Change, String> {
         if self.text.trim().is_empty() {
             return Err("输入框是空的".into());
         }
         match command {
-            VoiceCommand::DeleteLastSentence => {
-                let count = last_sentence(&self.text);
-                let total = self.text.graphemes(true).count();
-                let after: String = self.text.graphemes(true).take(total - count).collect();
-                let mut keys = self.to_end();
-                keys.push(Key::Backspace(count));
-                Ok(Change { keys, after })
-            }
-            _ => Ok(Change {
+            VoiceCommand::DeleteLastSentence => Ok(self.erase_tail(last_sentence(&self.text))),
+            VoiceCommand::DeleteAll => Ok(Change {
                 keys: self.clear(),
                 after: String::new(),
             }),
+            _ => Err("不是删除指令".into()),
         }
     }
 
@@ -115,7 +171,7 @@ impl BoxText {
     }
 }
 
-/// 最后一句有几个字（按字形数）：从末尾往前，删到上一个句号、问号、感叹号或换行为止，末尾的空白一起算。
+/// 没有匹配的听写段时，按句末标点、换行和空格计算最后一段的字形数。
 /// 英文的 . ! ? 后面要跟着空白才算句末（「3.5」里的点不算）
 pub fn last_sentence(text: &str) -> usize {
     let graphemes: Vec<&str> = text.graphemes(true).collect();
@@ -131,7 +187,46 @@ pub fn last_sentence(text: &str) -> usize {
     while start > 0 && !is_sentence_end(&graphemes, start - 1) {
         start -= 1;
     }
-    graphemes.len() - start
+    // 明确的分隔优先。单空格不拆英文短语、小数或中文句内夹的单个英文词。
+    let mut boundary = None;
+    let mut mixed = None;
+    let mut seen_cjk = false;
+    let mut i = start;
+    while i < end {
+        if !graphemes[i].trim().is_empty() {
+            seen_cjk |= graphemes[i].chars().any(is_cjk);
+            i += 1;
+            continue;
+        }
+        let gap = i;
+        while i < end && graphemes[i].trim().is_empty() {
+            i += 1;
+        }
+        if gap == start || i == end {
+            continue;
+        }
+        if i - gap > 1 || matches!(graphemes[gap], "　" | "\t") {
+            boundary = Some(gap);
+            mixed = None;
+            seen_cjk = false;
+            continue;
+        }
+        let left = graphemes[gap - 1].chars().any(is_cjk);
+        let right = graphemes[i].chars().any(is_cjk);
+        if left && right {
+            boundary = Some(gap);
+            mixed = None;
+        } else if left {
+            mixed = Some((gap, i));
+        } else if right {
+            // 一个嵌入中文的英文词或数字不是分句，英文短语后重新开一句则分开。
+            if !seen_cjk || mixed.is_some_and(|(_, first)| graphemes[first..gap].contains(&" ")) {
+                boundary = Some(gap);
+            }
+            mixed = None;
+        }
+    }
+    graphemes.len() - mixed.map(|(gap, _)| gap).or(boundary).unwrap_or(start)
 }
 
 fn is_sentence_end(graphemes: &[&str], at: usize) -> bool {
@@ -501,7 +596,7 @@ mod tests {
         doc
     }
 
-    // 主人 2026-11-24 定：「最后一句」= 从末尾往前删到上一个句号、问号、感叹号或换行
+    // 保留中英文句末规则，手打也可以用空格分段。
     #[test]
     fn the_last_sentence_runs_back_to_the_previous_full_stop_or_line_break() {
         for (text, left) in [
@@ -510,6 +605,14 @@ mod tests {
             ("第一句？第二句！第三句", "第一句？第二句！"),
             ("第一行\n第二行。  \n\n", "第一行\n"),
             ("只有一句，没有句号", ""),
+            ("今天有点累 明天再做吧", "今天有点累"),
+            ("第一件事 第二件事 第三件事", "第一件事 第二件事"),
+            ("今天测试 Claude Code", "今天测试"),
+            ("甲。第二段　第三段！  ", "甲。第二段"),
+            ("前面   版本 3.5 已发布", "前面"),
+            ("今天测试 Claude Code 明天继续", "今天测试 Claude Code"),
+            ("第一项  第二项😀", "第一项"),
+            ("Hello world  Another sentence", "Hello world"),
             ("Hello world. This is a test.", "Hello world."),
             ("Version 3.5 is out", ""),
             ("手打的。👨‍👩‍👧好", "手打的。"),
@@ -535,6 +638,42 @@ mod tests {
         assert_eq!(
             edit("  \n").delete(VoiceCommand::DeleteAll),
             Err("输入框是空的".into())
+        );
+    }
+
+    #[test]
+    fn undo_matches_only_the_current_target_and_exact_tail() {
+        let mut u = Undo::default();
+        let target = Some((1, 2));
+        let delete = VoiceCommand::DeleteLastSentence;
+        u.remember(target, "第一句没标点");
+        u.remember(target, "新句。还有半句");
+        let a = u
+            .delete(target, &edit("手写第一句没标点新句。还有半句"), delete)
+            .unwrap();
+        assert_eq!(a.after, "手写第一句没标点");
+        assert_eq!(
+            u.delete(target, &edit(&a.after), delete).unwrap().after,
+            "手写"
+        );
+        u.remember(target, "一 二");
+        assert_eq!(
+            u.delete(Some((2, 2)), &edit("保留一 二"), delete)
+                .unwrap()
+                .after,
+            "保留一"
+        );
+        u.remember(target, "一 二");
+        assert_eq!(
+            u.delete(target, &edit("一 二 手打"), delete).unwrap().after,
+            "一 二"
+        );
+        u.remember(target, "一 二");
+        assert_eq!(
+            u.delete(target, &edit("保留一 二"), VoiceCommand::DeleteAll)
+                .unwrap()
+                .after,
+            ""
         );
     }
 

@@ -291,6 +291,13 @@ fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Sessi
     }
 }
 
+// 听写工作线程按轮串行，但每轮是新线程；只跨轮共享输入框标识和分段指纹。
+static UNDO: std::sync::LazyLock<std::sync::Mutex<inputbox::Undo>> =
+    std::sync::LazyLock::new(Default::default);
+fn undo() -> std::sync::MutexGuard<'static, inputbox::Undo> {
+    UNDO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 这一轮哪家为主：上一轮屋里吵（开着风扇这类）、又选了豆包为主时，这轮微信为主、豆包备用
 /// （主人 2026-11-24 真实风扇录音：豆包错字 14～17%，微信 7%）。安静了就回到选的那家
 fn channel_for_round(chosen: Engine) -> Engine {
@@ -383,6 +390,7 @@ fn record(
         }
         let mut command: Option<(String, &str)> = None;
         let mut keys = Vec::new();
+        let mut remember = false;
         match event {
             Event::Input { name, .. } => status.microphone(name),
             Event::Started => opening.microphone = Some(round_began.elapsed()),
@@ -406,6 +414,7 @@ fn record(
             // 停顿只是一句说完（定稿上屏），不结束：一直听到主人再点一下、点面板、Esc，
             // 或者超过「最长听写时间」（主人 2026-11-15：说着说着停顿一下就断了，要能一直说）
             // 蓝麦克风=在听；识别出新字的那一阵子显示波浪（只认真的出字，咳嗽、敲桌子不算）
+            Event::Activity("unconfirmed") => gate.unconfirmed(),
             Event::Activity("no_result") => {
                 if !release.load(Ordering::Acquire) {
                     panel.listening_notice("两个通道都没有识别出文字，请再说一次");
@@ -442,7 +451,7 @@ fn record(
             } => {
                 loudest = loudest.max(peak);
                 last_gain = gain;
-                // 单独说完指令停一小会儿（设置「指令后等」，默认 0.6 秒）没再出新字就执行，不等云端定稿
+                // 只允许翻译提前执行；删除、全部删除、发送必须等定稿。
                 if let Some(spoken) = gate.due(Instant::now()) {
                     command = Some((spoken, "停够了执行"));
                 }
@@ -481,12 +490,14 @@ fn record(
                 let now_sent = sent.load(Ordering::Acquire);
                 if now_sent != seen_sent {
                     seen_sent = now_sent;
+                    undo().clear();
                     live.user_sent();
                 }
                 // 主人动了键盘或鼠标：这句不再往回改字，只往后接
                 let now_touched = touched.load(Ordering::Acquire);
                 if now_touched != seen_touched {
                     seen_touched = now_touched;
+                    undo().clear();
                     live.user_touched();
                     delivery.touched(Probe::start);
                 }
@@ -496,6 +507,7 @@ fn record(
                     match gate.finished(&text, is_command) {
                         Finish::Text(text) => {
                             let output = post.finalize_text(&text, crate::broker::now_ms());
+                            remember = matches!(&output,Output::Text(s)|Output::Snippet(s) if !s.trim().is_empty());
                             keys = live.finalize_from(&text, output);
                         }
                         Finish::Command(spoken) => {
@@ -519,6 +531,10 @@ fn record(
         typed_any |= keys.iter().any(|k| matches!(k, Key::Text(_)));
         if deliver(&mut delivery, &keys, panel) {
             typed += 1;
+        }
+        if remember && !delivery.holding() && target.is_some() && foreground_text_target() == target
+        {
+            undo().remember(target, live.finalized_segment());
         }
         if let Some((spoken, how)) = command
             && let Some(command) = post.command_only(&spoken)
@@ -688,10 +704,12 @@ fn run_command(
         return Ran::Nothing;
     }
     if command == VoiceCommand::Send {
+        undo().clear();
         send_keys(&[Key::Enter]);
         live.box_changed("");
         return Ran::Done;
     }
+    let focus = foreground_text_target();
     let read = inputbox::read(terminal, &|keys| send_keys(keys), panel.hwnd());
     let box_text = match read {
         Ok(box_text) => box_text,
@@ -721,7 +739,12 @@ fn run_command(
         }
         return Ran::Translate(box_text, target);
     }
-    match box_text.delete(command) {
+    if focus.is_none() || foreground_text_target() != focus {
+        panel.listening_notice("焦点已变，未删除");
+        return Ran::Nothing;
+    }
+    let change = undo().delete(focus, &box_text, command);
+    match change {
         Ok(change) => {
             send_keys(&change.keys);
             live.box_changed(&change.after);
@@ -821,6 +844,7 @@ fn apply_translation(
             return false;
         }
     }
+    undo().clear();
     let change = job.source.replace(&translated);
     if let Err(reason) = try_send_keys(&change.keys) {
         println!("翻译回来：{reason}（{waited} ms）");

@@ -9,7 +9,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceCommand {
-    /// 删掉输入框里最后一句
+    /// 撤回末尾一句或一段
     DeleteLastSentence,
     /// 清空整个输入框
     DeleteAll,
@@ -65,7 +65,7 @@ impl VoiceCommand {
     /// 做什么（控制面板菜单里那一行，要短）
     pub fn effect(self) -> &'static str {
         match self {
-            Self::DeleteLastSentence => "删掉输入框里最后一句",
+            Self::DeleteLastSentence => "撤回末尾一句或一段",
             Self::DeleteAll => "清空整个输入框",
             Self::Send => "按回车",
             Self::TranslateToEnglish => "整个输入框翻成英文",
