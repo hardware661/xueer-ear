@@ -3,11 +3,11 @@
 > 任何 AI 接手先读这里；每次会话收尾在最上面追加一节（最新在上），写清做了什么、验证了什么、还差什么。
 > 计划原文：主人桌面 `雪耳xueer-ear计划-v1.md`（v1.1）。
 
-## 2026-12-24 · 长文翻译不触发静音收起 + 终端长文替换适配 Gemini CLI（本机已更新）
+## 2026-12-24 · 回退轮询强收起回归 + 终端长译文单事务流式粘贴（本机已更新）
 
-- 静音自动收起暂停保护（`crates/winh-host/src/dictation.rs`、`crates/winh-host/src/hotkey.rs`）：`ListenClock` 新增 `set_busy`（原子标记）；语音翻译进行中（含译文写回期间）暂停静音倒计时，翻译结束或作废后先重置活动时间再恢复倒计时（最长听写时限仍生效）；手动停止后回来的译文不再闪回监听外观，失败提示改走 `panel.notice` 防止被轮询立刻盖掉。
-- 终端清空与长文替换适配（`crates/winh-host/src/typing.rs`、`crates/winh-host/src/inputbox.rs`、`crates/winh-host/src/hotkey.rs`）：终端全清空改为按可见行数发 `Ctrl+U`（`Key::ClearLine`）+ 换行退格，替代上百次逐字退格；终端长译文（>40 字）改为按 ≤400 字分块走 `Ctrl+Shift+V` 括号粘贴（`Key::TerminalPaste`，严格低于 Gemini CLI 的 500 字长粘贴折叠阈值），粘贴失败自动回退逐字键入。另确认常规边说边打阶段雪耳对各终端发送同一套 `SendInput` 流，Gemini CLI 的持续打字偏卡源于其 Ink/React `useTextBuffer` 对每个字符都做 undo 快照与整框重排。
-- 验证：WSL 六包 326 通过、0 失败、2 忽略；Windows MSVC 全量 390 通过、0 失败、2 忽略（含新增 `ListenClock` 翻译暂停与重置计时、终端分块粘贴与按行清空测试）；Windows release 构建完成，已备份并替换本机 `xueer-ear-host.exe`，重启后核对 SHA-256 一致且双进程运行正常。未做真机麦克风 + Gemini CLI 长文翻译实测；未推送 GitHub（公开仓推送前需主人确认）。
+- 静音自动收起部分回退 `247835f`（`crates/winh-host/src/dictation.rs`、`hotkey.rs`、`crates/backend/src/engine.rs`）：移除轮询线程的 `ListenClock` 与 `Input::Timeout` 强制收起，恢复原先由 `record()` 的 `Event::Progress` 驱动 `quiet_stop` 与 `max_listen`，并加上 `translation.is_none()` 保护与翻译完成/作废后重置 `last_text`——云端收尾、自动整理定稿、备用重试与长文翻译期间都不会再半路收起面板；保留 `247835f` 里的 3 秒/5 秒选项、短促杂音无字不误报（`ActivityEvent::Sustained` / `empty_notice`）与出字后才播报切通道提示。
+- 终端长译文改为单次剪贴板事务流式括号粘贴（`crates/winh-host/src/clipboard.rs`、`typing.rs`、`inputbox.rs`、`hotkey.rs`）：清空保留按可见行数发 `Ctrl+U`（`Key::ClearLine`）；超过 40 字的终端译文改为 `Key::TerminalPaste(Vec<String>)`，每块 ≤40 字、在同一次剪贴板保存/还原里以 15 ms 间隔连续发 `Ctrl+Shift+V`（`clipboard::paste_chunks`），既呈连贯流式刷出、又避开 Gemini CLI 单字重排卡顿与 500 字折叠阈值，任一块失败仅回退补打剩余片段。
+- 验证：WSL 六包 324 通过、0 失败、2 忽略；Windows MSVC 全量 388 通过、0 失败、2 忽略；Windows release 构建完成，已备份并替换本机 `xueer-ear-host.exe`，重启后核对 SHA-256 一致且双进程运行正常。未做真机麦克风 + Gemini CLI 长文翻译实测；未推送 GitHub（公开仓推送前需主人确认）。
 
 ## 2026-12-23 · 适配 Gemini CLI 终端输入框（本机已更新）
 
