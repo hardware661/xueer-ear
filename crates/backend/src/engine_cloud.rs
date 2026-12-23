@@ -3,7 +3,7 @@
 use super::{Audio, Capture, Counts, Event, Source, doubao_turn, wetype};
 use crate::{
     Result, race,
-    recognition::{Decision, Health, decision},
+    recognition::{Decision, Health, decision, empty_notice},
     replay::Replay,
     settings::Engine,
 };
@@ -268,10 +268,14 @@ fn retry_tail(
     channel: &Channel,
     replay: &mut Replay,
     from: Kind,
+    sustained: bool,
+    primary_failed: bool,
     output: &mut impl FnMut(Event) -> Result<()>,
 ) -> Result<(String, bool)> {
     let Some(chunks) = replay.take_for_retry() else {
-        output(Event::Activity("no_result"))?;
+        if let Some(reason) = empty_notice(sustained, primary_failed) {
+            output(Event::Activity(reason))?;
+        }
         return Ok((String::new(), false));
     };
     let to = from.other();
@@ -298,11 +302,13 @@ fn retry_tail(
             }
             Ok(())
         });
+        let failed = final_text.is_err();
         let final_text = final_text.unwrap_or_default();
         let confirmed = !final_text.trim().is_empty();
         Ok(Some((
             if confirmed { final_text } else { partial },
             confirmed,
+            failed,
         )))
     });
     let retry = wait_tail(
@@ -315,8 +321,13 @@ fn retry_tail(
     if stop.load(Ordering::Acquire) {
         return Ok((String::new(), false));
     }
-    let (recovered, confirmed) = retry.ok().flatten().unwrap_or_default();
-    to.record(confirmed);
+    let (recovered, confirmed, failed) = retry
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (String::new(), false, true));
+    if confirmed || failed || sustained {
+        to.record(confirmed);
+    }
     eprintln!(
         "收句重试 channel={} elapsed_ms={} confirmed={} empty={}",
         to.name(),
@@ -324,8 +335,11 @@ fn retry_tail(
         confirmed,
         recovered.is_empty()
     );
-    if recovered.is_empty() {
-        output(Event::Activity("no_result"))?;
+    if recovered.trim().is_empty() {
+        if let Some(reason) = empty_notice(sustained, primary_failed && failed) {
+            output(Event::Activity(reason))?;
+        }
+        return Ok((String::new(), false));
     } else {
         output(Event::Channel {
             name: to.name(),
@@ -387,6 +401,36 @@ fn wait_tail<T>(
 }
 
 #[test]
+fn exhausted_retry_only_notifies_for_speech_or_real_failure() {
+    let channel = Channel::new(Engine::Doubao, None);
+    let mut replay = Replay::default();
+    replay.take_for_retry().unwrap();
+    for (sustained, failed, expected) in [
+        (false, false, None),
+        (true, false, Some("no_result")),
+        (false, true, Some("channel_failure")),
+    ] {
+        let mut notice = None;
+        retry_tail(
+            &AtomicBool::new(false),
+            &channel,
+            &mut replay,
+            Kind::Doubao,
+            sustained,
+            failed,
+            &mut |event| {
+                if let Event::Activity(reason) = event {
+                    notice = Some(reason);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(notice, expected);
+    }
+}
+
+#[test]
 fn silent_retry_times_out_and_rejects_late_text() {
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = AtomicBool::new(false);
@@ -404,13 +448,19 @@ fn silent_retry_times_out_and_rejects_late_text() {
 }
 
 fn split_tail(audio: Vec<u8>) -> [Audio; 3] {
-    [Audio::End, Audio::Start, Audio::Chunk(audio)]
+    [
+        Audio::End { sustained: false },
+        Audio::Start,
+        Audio::Chunk(audio),
+    ]
 }
 
 #[test]
 fn early_final_keeps_next_chunk_once() {
     let events = split_tail(vec![1, 2, 3]);
-    assert!(matches!(&events,[Audio::End,Audio::Start,Audio::Chunk(bytes)] if bytes==&[1,2,3]));
+    assert!(
+        matches!(&events,[Audio::End {..},Audio::Start,Audio::Chunk(bytes)] if bytes==&[1,2,3])
+    );
 }
 
 /// 主人的热词（数据目录里的热词表，按现在的设置要不要带自带表）；读不到就没有提示
@@ -507,7 +557,7 @@ pub fn run(
                     }
                 }
             }
-            Ok(Audio::End) => {
+            Ok(Audio::End { sustained }) => {
                 if let Some(ended) = turn.take() {
                     let began = Instant::now();
                     let (part, confirmed) = 'finish: {
@@ -562,12 +612,18 @@ pub fn run(
                                 break 'finish (std::mem::take(&mut visible), false);
                             }
                             Decision::Retry => {
-                                from.record(false);
+                                // Still retry short words, but don't downgrade a provider
+                                // for correctly returning nothing on a noise burst.
+                                if result.is_err() || sustained {
+                                    from.record(false);
+                                }
                                 break 'finish retry_tail(
                                     &stop,
                                     &channel,
                                     &mut replay,
                                     from,
+                                    sustained,
+                                    result.is_err(),
                                     &mut output,
                                 )?;
                             }

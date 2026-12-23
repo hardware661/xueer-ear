@@ -20,7 +20,7 @@ pub const SETTLE_MS_OPTIONS: &[u32] = &[300, 600, 1000, 1500];
 /// 指令前要停多久才算单独说（毫秒）的几档；手写的 300～3000 之间也认
 pub const PAUSE_MS_OPTIONS: &[u32] = &[500, 1000, 1500, 2000];
 /// 多久没有新字自动结束（秒）的几档；手写的 3～600 之间也认
-pub const QUIET_STOP_OPTIONS: &[u32] = &[5, 10, 20, 30, 60];
+pub const QUIET_STOP_OPTIONS: &[u32] = &[3, 5, 10, 20, 30, 60];
 /// 一次最长听多久（分钟）的几档；手写的 1～240 之间也认
 pub const MAX_LISTEN_OPTIONS: &[u32] = &[10, 30, 60, 120];
 

@@ -19,6 +19,8 @@ pub enum ActivityEvent {
     /// 停了一会儿（至少 200 ms）后又开口了：前面停了多少毫秒；这一轮还没听到过说话时是 `u32::MAX`。
     /// 快捷键听写拿它判断语音指令前有没有停够（主人 2026-11-24：先停 1 秒，再单独说指令）
     Voice(u32),
+    /// 已有约 300 ms 人声。只供收起计时和空结果提示使用，不拦截短词。
+    Sustained,
     /// Includes the onset and up to 600 ms of preceding audio.
     Started(Vec<i16>),
     Audio(Vec<i16>),
@@ -42,6 +44,7 @@ pub struct Activity {
     quiet: Option<usize>,
     /// 连着几帧是说话（不到 `ATTACK_FRAMES` 帧的算杂音，不算开口）
     run: usize,
+    voiced: usize,
     /// 这一轮说话比底噪响多少倍（看原声，不看降噪后的）
     room: Room,
 }
@@ -84,6 +87,7 @@ impl Activity {
             noise: 10.0,
             quiet: None,
             run: 0,
+            voiced: 0,
             room: Room::default(),
         })
     }
@@ -142,6 +146,16 @@ impl Activity {
                     self.noise = self.noise * 0.98 + rms.min(3000.0) * 0.02;
                 }
                 self.room.frame(frame_rms(&frame), voice);
+                // Never count preroll, the silence tail or an isolated impact as
+                // sustained speech. Permit short gaps between syllables.
+                if voice {
+                    self.voiced += FRAME_SAMPLES;
+                    if self.voiced >= SAMPLE_RATE as usize * 300 / 1000 {
+                        events.push(ActivityEvent::Sustained);
+                    }
+                } else if !self.active || self.silent + FRAME_SAMPLES >= VOICE_GAP_SAMPLES {
+                    self.voiced = 0;
+                }
                 self.pause(voice, &mut events);
                 self.frame(frame, voice, &mut events);
             }
@@ -224,6 +238,7 @@ impl Activity {
         self.pending.clear();
         self.pending_detect.clear();
         self.preroll.clear();
+        self.voiced = 0;
         self.attack = 0;
         self.silent = 0;
         events
@@ -287,6 +302,26 @@ mod tests {
         gate.push(&vec![0; 64_000]);
         let next = pauses(&gate.push(&voice(8_000)));
         assert!((3_950..=4_050).contains(&next[0]), "{next:?}");
+    }
+
+    #[test]
+    fn brief_sounds_still_reach_recognition_but_do_not_hold_the_panel_open() {
+        let mut gate = Activity::with_silence_seconds(1).unwrap();
+        let mut pcm = voice(1600); // 100 ms, long enough to start a turn
+        pcm.extend(vec![0; 24_000]);
+        let events = gate.push(&pcm);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ActivityEvent::Started(_)))
+        );
+        assert!(!events.contains(&ActivityEvent::Sustained));
+        assert!(
+            gate.push(&voice(16_000))
+                .contains(&ActivityEvent::Sustained)
+        );
+        gate.finish();
+        assert!(!gate.push(&pcm).contains(&ActivityEvent::Sustained));
     }
 
     #[test]
@@ -422,7 +457,7 @@ mod tests {
                     }
                     ActivityEvent::Audio(pcm) => sent.extend(pcm),
                     ActivityEvent::Ended => log.push(format!("end@{}", i * 100)),
-                    ActivityEvent::Voice(_) => {}
+                    ActivityEvent::Voice(_) | ActivityEvent::Sustained => {}
                 }
             }
         }

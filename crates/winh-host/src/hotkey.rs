@@ -6,7 +6,7 @@
 //! 语音指令管整个输入框（`inputbox`）；什么时候算单独说的指令见 `command_gate`。
 use crate::{
     command_gate::{CommandGate, Finish, Partial},
-    dictation::{Dictation, Effect, Input, Panel},
+    dictation::{Dictation, Effect, Input, ListenClock, Panel},
     focus::{Delivery, Probe, Route},
     inputbox::{self, BoxText, Kind},
     panel::{self, Click, Look, PanelHandle},
@@ -18,7 +18,7 @@ use crate::{
 use std::{
     mem::size_of,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc,
     },
@@ -83,6 +83,7 @@ impl Drop for Hotkey {
 }
 
 struct Session {
+    clock: Arc<OnceLock<ListenClock>>,
     release: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     superseded: Arc<AtomicBool>,
@@ -119,6 +120,14 @@ fn poll_loop(vk: u32, stop: &AtomicBool, status: &Status) {
         if session.as_ref().is_some_and(|s| s.worker.is_finished()) {
             let _ = session.take().unwrap().worker.join();
             inputs.push(Input::SessionEnded);
+        } else if state.panel() == Panel::Listening
+            && session
+                .as_ref()
+                .and_then(|s| s.clock.get())
+                .is_some_and(|clock| clock.expired(now))
+        {
+            // Finish capture and hide now. Keep the worker alive to deliver the tail.
+            inputs.push(Input::Timeout);
         }
         // 只在没在听写、旧键也松开时换键
         if session.is_none()
@@ -230,6 +239,8 @@ fn poll_loop(vk: u32, stop: &AtomicBool, status: &Status) {
 }
 
 fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Session {
+    let clock = Arc::new(OnceLock::new());
+    let worker_clock = clock.clone();
     let release = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
     let superseded = Arc::new(AtomicBool::new(false));
@@ -251,8 +262,20 @@ fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Sessi
         }
         // 这一轮开始：雪儿 speaker 先不出声，这轮结束（收起、出错、被新一轮接替）再念
         let _round = status.round();
+        // Waiting for the previous final can take longer than a 3 s timeout.
+        // Count only this session, never the preceding worker's wait.
+        let settings = crate::broker::settings().0;
+        let listening = worker_clock.get_or_init(|| {
+            ListenClock::new(
+                Instant::now(),
+                settings.quiet_stop(),
+                Duration::from_secs(u64::from(settings.max_listen_minutes) * 60),
+            )
+        });
         let cancelled = worker_cancel.clone();
         let result = record(
+            &settings,
+            listening,
             worker_release,
             worker_cancel,
             worker_superseded,
@@ -282,6 +305,7 @@ fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Sessi
         }
     });
     Session {
+        clock,
         release,
         cancel,
         superseded,
@@ -313,6 +337,8 @@ fn channel_for_round(chosen: Engine) -> Engine {
 /// 录一轮音：中间结果边说边打到光标处，每句定稿换成整理后的文字或执行指令。
 /// 停顿只收句不结束；主人再点一下 / 点面板 / Esc，或到「最长听写时间」才结束（面板变灰）。
 fn record(
+    settings: &Settings,
+    clock: &ListenClock,
     release: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     superseded: Arc<AtomicBool>,
@@ -327,7 +353,6 @@ fn record(
     let mut seen_sent = 0;
     let mut seen_touched = 0;
     // 设置文件坏了就先用默认值听写，这一轮结束时再提示（开头提示会被「在听」的样子马上盖掉）
-    let settings = crate::broker::settings().0;
     let post = crate::broker::postprocess();
     let terminal = foreground_is_terminal();
     let mut live = Live::new(terminal);
@@ -338,11 +363,12 @@ fn record(
         None => Source::MicrophoneHold {
             device: settings.microphone.clone(),
             release: release.clone(),
+            activity: clock.activity.clone(),
         },
     };
     let wave_probe = matches!(&source, Source::Wave(_));
     // 这一轮听写期间别的程序小声一点，record 结束（含出错返回）时恢复
-    let _ducking = (!wave_probe).then(|| crate::broker::duck_others(&settings));
+    let _ducking = (!wave_probe).then(|| crate::broker::duck_others(settings));
     // 前台有没有能打字的地方（终端一律当能打字）；没有的话这一轮的字攒着、说完复制
     let mut delivery = Delivery::new((!wave_probe && !terminal).then(Probe::start));
     // 「被新一轮取消」要单独记：引擎收完一轮正常结束时也会把传进去的 stop 置位（Capture 的 Drop），
@@ -362,13 +388,13 @@ fn record(
         });
     }
     let mut typed_any = false;
+    let mut missed_speech = false;
+    let mut fallback_notice = None;
     // 雪耳往屏幕上发过几次会改字的键：译文回来时这个数变了，说明框里又多了字，译文就过时了
     let mut typed = 0_u32;
-    let started = Instant::now();
     // 最近一次识别出新字的时间；开头留出说第一句的时间
     let mut last_text = Instant::now();
     let mut last_heard = String::new();
-    let max_listen = Duration::from_secs(u64::from(settings.max_listen_minutes) * 60);
     // 这一句里说话的最大音量和最后的增益，一句说完写一行日志（只记数字，不记内容）
     let (mut loudest, mut last_gain) = (0_u32, 1_f32);
     // 语音指令：前面停够、单独说、说完停一下才算（主人 2026-11-24）
@@ -401,13 +427,9 @@ fn record(
                 waited_ms,
             } => {
                 status.channel(name);
-                if fallback && !release.load(Ordering::Acquire) {
-                    panel.listening_notice(&format!(
-                        "{}暂不可用或较慢，这句改用{}",
-                        channel_name(other_channel(name)),
-                        channel_name(name)
-                    ));
-                }
+                // A provider can legitimately return no words on a short noise.
+                // Only announce a switch once it actually produces text.
+                fallback_notice = fallback.then_some(name);
                 opening.connected(name, waited_ms);
             }
             Event::Voice { pause_ms } => gate.voice(pause_ms),
@@ -416,8 +438,14 @@ fn record(
             // 蓝麦克风=在听；识别出新字的那一阵子显示波浪（只认真的出字，咳嗽、敲桌子不算）
             Event::Activity("unconfirmed") => gate.unconfirmed(),
             Event::Activity("no_result") => {
+                missed_speech = true;
                 if !release.load(Ordering::Acquire) {
-                    panel.listening_notice("两个通道都没有识别出文字，请再说一次");
+                    panel.listening_notice("这句没听清，请再说一次");
+                }
+            }
+            Event::Activity("channel_failure") => {
+                if !release.load(Ordering::Acquire) {
+                    panel.listening_notice("识别服务未响应，请稍后再试");
                 }
             }
             Event::Activity(phase) => {
@@ -429,6 +457,7 @@ fn record(
                 status.phase(if phase == "paused" { "armed" } else { phase });
                 if phase == "paused" {
                     last_heard.clear();
+                    fallback_notice = None;
                     println!("一句说完：原始峰值 {loudest}，自动放大 {last_gain:.1} 倍");
                     loudest = 0;
                 }
@@ -463,14 +492,19 @@ fn record(
                 {
                     panel.set_if_changed(Look::Listening);
                 }
-                // 到「最长听写时间」，或者好一阵（设置「没有新字自动结束」，默认 10 秒）没识别出新字，就自己结束
-                if started.elapsed() >= max_listen || last_text.elapsed() >= settings.quiet_stop() {
-                    release.store(true, Ordering::Release);
-                }
             }
             Event::Speech(speech) => {
                 if !speech.text.trim().is_empty() {
                     opening.first_text(round_began.elapsed());
+                    if let Some(name) = fallback_notice.take()
+                        && !release.load(Ordering::Acquire)
+                    {
+                        panel.listening_notice(&format!(
+                            "{}暂不可用或较慢，这句改用{}",
+                            channel_name(other_channel(name)),
+                            channel_name(name)
+                        ));
+                    }
                 }
                 // 定稿只补标点不算新字，不能给本轮的空闲计时续命。
                 if !speech.text.trim().is_empty()
@@ -480,8 +514,12 @@ fn record(
                         .filter(|c| c.is_alphanumeric())
                         .eq(last_heard.chars().filter(|c| c.is_alphanumeric()))
                 {
-                    last_heard = speech.text.clone();
                     last_text = Instant::now();
+                    // A delayed corrected final is not another utterance.
+                    if !speech.final_result || last_heard.is_empty() {
+                        clock.touch(last_text);
+                    }
+                    last_heard.clone_from(&speech.text);
                     if !release.load(Ordering::Acquire) {
                         panel.set_if_changed(Look::Speaking);
                     }
@@ -607,7 +645,7 @@ fn record(
             }
         }
     }
-    if !typed_any && !translated_requested && !stopped.load(Ordering::Acquire) {
+    if missed_speech && !typed_any && !translated_requested && !stopped.load(Ordering::Acquire) {
         crate::sound::play(crate::sound::Cue::Missed, settings.sounds_enabled);
     }
     Ok(())

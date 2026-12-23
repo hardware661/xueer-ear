@@ -66,7 +66,7 @@ You need Windows 11, a network connection and a microphone. Administrator rights
 1. Download `xueer-ear-<version>-windows-x64-setup.exe` from the [releases page](https://github.com/hardware661/xueer-ear/releases/latest). A portable ZIP is also available.
 2. Run the installer. It is not code-signed, so SmartScreen may say "Windows protected your PC"; click "More info", then "Run anyway". You can check the file against `SHA256SUMS.txt`.
 3. On first launch the background service starts automatically.
-4. Click into any text field, tap Right Alt and start talking. Tap it again, click the panel or press Esc to stop. Dictation also stops after 10 seconds without new text (adjustable under 更多设置).
+4. Click into any text field, tap Right Alt and start talking. Tap it again, click the panel or press Esc to stop. Dictation stops after 10 seconds of inactivity by default (adjustable down to 3 seconds under 更多设置). Sustained speech keeps it open even while recognition is pending. Brief sounds without words do not extend the timer or trigger a missed-speech warning. The last sentence can finish in the background.
 
 The hotkey can be changed to Right Ctrl, CapsLock, F8 or F9 in the control panel. A tap counts when you release the key: holding it does nothing, and listening starts after you let go, so Alt never opens an app's menu bar. Pressing it together with another modifier is a chord, not a tap.
 

@@ -87,3 +87,20 @@ mod tests {
         assert!(budget(u64::MAX) <= Duration::from_secs(4));
     }
 }
+
+// A recognizer returning no words does not imply the service failed.
+pub fn empty_notice(sustained: bool, failed: bool) -> Option<&'static str> {
+    if failed {
+        Some("channel_failure")
+    } else {
+        sustained.then_some("no_result")
+    }
+}
+
+#[test]
+fn a_short_empty_turn_is_not_an_outage_or_a_missed_sentence() {
+    assert_eq!(empty_notice(false, false), None);
+    assert_eq!(empty_notice(true, false), Some("no_result"));
+    assert_eq!(empty_notice(true, true), Some("channel_failure"));
+    assert_eq!(empty_notice(false, true), Some("channel_failure"));
+}

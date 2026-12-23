@@ -950,6 +950,10 @@ mod tests {
         let quick = pick_timing(&s, Timing::Silence, find(&silence, "1 秒").0).unwrap();
         assert_eq!(quick.silence_seconds, 1);
         let quiet = timing_choices(&s, Timing::QuietStop);
+        let brief = pick_timing(&quick, Timing::QuietStop, find(&quiet, "3 秒").0).unwrap();
+        assert_eq!(brief.quiet_stop_seconds, 3);
+        assert_eq!(brief.silence_seconds, 1);
+        assert!(brief.validate().is_ok());
         let patient = pick_timing(&s, Timing::QuietStop, find(&quiet, "30 秒").0).unwrap();
         assert_eq!(patient.quiet_stop_seconds, 30);
         let listen = timing_choices(&s, Timing::Listen);
