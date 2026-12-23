@@ -6,7 +6,7 @@
 //! 语音指令管整个输入框（`inputbox`）；什么时候算单独说的指令见 `command_gate`。
 use crate::{
     command_gate::{CommandGate, Finish, Partial},
-    dictation::{Dictation, Effect, Input, ListenClock, Panel},
+    dictation::{Dictation, Effect, Input, Panel},
     focus::{Delivery, Probe, Route},
     inputbox::{self, BoxText, Kind},
     panel::{self, Click, Look, PanelHandle},
@@ -18,7 +18,7 @@ use crate::{
 use std::{
     mem::size_of,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc,
     },
@@ -83,7 +83,6 @@ impl Drop for Hotkey {
 }
 
 struct Session {
-    clock: Arc<OnceLock<ListenClock>>,
     release: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     superseded: Arc<AtomicBool>,
@@ -120,14 +119,6 @@ fn poll_loop(vk: u32, stop: &AtomicBool, status: &Status) {
         if session.as_ref().is_some_and(|s| s.worker.is_finished()) {
             let _ = session.take().unwrap().worker.join();
             inputs.push(Input::SessionEnded);
-        } else if state.panel() == Panel::Listening
-            && session
-                .as_ref()
-                .and_then(|s| s.clock.get())
-                .is_some_and(|clock| clock.expired(now))
-        {
-            // Finish capture and hide now. Keep the worker alive to deliver the tail.
-            inputs.push(Input::Timeout);
         }
         // 只在没在听写、旧键也松开时换键
         if session.is_none()
@@ -239,8 +230,6 @@ fn poll_loop(vk: u32, stop: &AtomicBool, status: &Status) {
 }
 
 fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Session {
-    let clock = Arc::new(OnceLock::new());
-    let worker_clock = clock.clone();
     let release = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
     let superseded = Arc::new(AtomicBool::new(false));
@@ -262,20 +251,10 @@ fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Sessi
         }
         // 这一轮开始：雪儿 speaker 先不出声，这轮结束（收起、出错、被新一轮接替）再念
         let _round = status.round();
-        // Waiting for the previous final can take longer than a 3 s timeout.
-        // Count only this session, never the preceding worker's wait.
         let settings = crate::broker::settings().0;
-        let listening = worker_clock.get_or_init(|| {
-            ListenClock::new(
-                Instant::now(),
-                settings.quiet_stop(),
-                Duration::from_secs(u64::from(settings.max_listen_minutes) * 60),
-            )
-        });
         let cancelled = worker_cancel.clone();
         let result = record(
             &settings,
-            listening,
             worker_release,
             worker_cancel,
             worker_superseded,
@@ -305,7 +284,6 @@ fn begin(panel: PanelHandle, status: Status, previous: Option<Session>) -> Sessi
         }
     });
     Session {
-        clock,
         release,
         cancel,
         superseded,
@@ -338,7 +316,6 @@ fn channel_for_round(chosen: Engine) -> Engine {
 /// 停顿只收句不结束；主人再点一下 / 点面板 / Esc，或到「最长听写时间」才结束（面板变灰）。
 fn record(
     settings: &Settings,
-    clock: &ListenClock,
     release: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     superseded: Arc<AtomicBool>,
@@ -363,7 +340,6 @@ fn record(
         None => Source::MicrophoneHold {
             device: settings.microphone.clone(),
             release: release.clone(),
-            activity: clock.activity.clone(),
         },
     };
     let wave_probe = matches!(&source, Source::Wave(_));
@@ -392,8 +368,11 @@ fn record(
     let mut fallback_notice = None;
     // 雪耳往屏幕上发过几次会改字的键：译文回来时这个数变了，说明框里又多了字，译文就过时了
     let mut typed = 0_u32;
+    // 这一轮什么时候开始、最多听多久；开头和每轮定稿/翻译完都从此刻起算 quiet_stop
+    let started = Instant::now();
+    let max_listen = Duration::from_secs(u64::from(settings.max_listen_minutes) * 60);
     // 最近一次识别出新字的时间；开头留出说第一句的时间
-    let mut last_text = Instant::now();
+    let mut last_text = started;
     let mut last_heard = String::new();
     // 这一句里说话的最大音量和最后的增益，一句说完写一行日志（只记数字，不记内容）
     let (mut loudest, mut last_gain) = (0_u32, 1_f32);
@@ -492,6 +471,12 @@ fn record(
                 {
                     panel.set_if_changed(Look::Listening);
                 }
+                if !wave_probe
+                    && (started.elapsed() >= max_listen
+                        || (translation.is_none() && last_text.elapsed() >= settings.quiet_stop()))
+                {
+                    release.store(true, Ordering::Release);
+                }
             }
             Event::Speech(speech) => {
                 if !speech.text.trim().is_empty() {
@@ -515,10 +500,6 @@ fn record(
                         .eq(last_heard.chars().filter(|c| c.is_alphanumeric()))
                 {
                     last_text = Instant::now();
-                    // A delayed corrected final is not another utterance.
-                    if !speech.final_result || last_heard.is_empty() {
-                        clock.touch(last_text);
-                    }
                     last_heard.clone_from(&speech.text);
                     if !release.load(Ordering::Acquire) {
                         panel.set_if_changed(Look::Speaking);
@@ -587,7 +568,6 @@ fn record(
                     translation = VoiceTranslation::start(source, target, input, typed)
                         .map_err(|reason| panel.listening_notice(&format!("翻译失败：{reason}")))
                         .ok();
-                    clock.set_busy(translation.is_some(), Instant::now());
                     if translation.is_some() {
                         panel.set(Look::Connecting);
                     }
@@ -600,7 +580,7 @@ fn record(
         {
             println!("翻译作废：输入框在等译文时变了");
             translation = None;
-            clock.set_busy(false, Instant::now());
+            last_text = Instant::now();
             panel.set(Look::Listening);
         }
         if let Some(job) = translation.as_ref()
@@ -616,7 +596,7 @@ fn record(
             ) {
                 typed += 1;
             }
-            clock.set_busy(false, Instant::now());
+            last_text = Instant::now();
         }
         if release.load(Ordering::Acquire) && !wave_probe {
             return Ok(());
@@ -632,7 +612,6 @@ fn record(
         println!("没找到输入框，这轮 {} 字放进剪贴板", text.chars().count());
     }
     if let Err(error) = result {
-        clock.set_busy(false, Instant::now());
         // 屏幕上已经出的字不动；还没说定的那截原样存进历史，免得白说
         if !stopped.load(Ordering::Acquire) {
             post.keep_unfinished(live.leftover(), crate::broker::now_ms());
@@ -654,7 +633,6 @@ fn record(
                 panel.notice("翻译回来时输入框已经变了，没替换");
             }
         }
-        clock.set_busy(false, Instant::now());
     }
     if missed_speech && !typed_any && !translated_requested && !stopped.load(Ordering::Acquire) {
         crate::sound::play(crate::sound::Cue::Missed, settings.sounds_enabled);
@@ -1434,7 +1412,7 @@ fn try_send_keys(keys: &[Key]) -> Result<(), String> {
                     }
                 }
             }
-            Key::TerminalPaste(text) => {
+            Key::TerminalPaste(chunks) => {
                 flush(&mut inputs);
                 let press = || {
                     let mut ctrl_shift_v = vec![key(VK_CONTROL, 0, 0), key(VK_SHIFT, 0, 0)];
@@ -1443,15 +1421,15 @@ fn try_send_keys(keys: &[Key]) -> Result<(), String> {
                     ctrl_shift_v.push(key(VK_CONTROL, 0, KEYEVENTF_KEYUP));
                     flush(&mut ctrl_shift_v);
                 };
-                match crate::clipboard::paste(text, &press) {
+                match crate::clipboard::paste_chunks(chunks, &press, Duration::from_millis(15)) {
                     Ok(()) => {}
-                    Err(crate::clipboard::PasteError::NotPressed(reason)) => {
+                    Err((from, crate::clipboard::PasteError::NotPressed(reason))) => {
                         eprintln!("终端没法粘贴（{reason}），改成打字");
-                        try_send_keys(&[Key::Text(text.clone())])?;
+                        try_send_keys(&[Key::Text(chunks[from..].concat())])?;
                     }
-                    Err(crate::clipboard::PasteError::NotTaken) => {
+                    Err((from, crate::clipboard::PasteError::NotTaken)) => {
                         eprintln!("终端未接收 Ctrl+Shift+V 粘贴，改成打字");
-                        try_send_keys(&[Key::Text(text.clone())])?;
+                        try_send_keys(&[Key::Text(chunks[from..].concat())])?;
                     }
                 }
             }

@@ -33,8 +33,6 @@ pub enum Source {
     MicrophoneHold {
         device: Option<String>,
         release: Arc<AtomicBool>,
-        // Local VAD can extend a live utterance even when a provider is stuck.
-        activity: Arc<std::sync::Mutex<Instant>>,
     },
     Wave(PathBuf),
     WaveHold(PathBuf),
@@ -171,9 +169,6 @@ fn produce(
     let finite_wave = matches!(&source, Source::Wave(_));
     let settings = Settings::load_default()?;
     let mut turns = AudioTurns::new(sender, settings.silence_seconds, settings.noise_reduction)?;
-    if let Source::MicrophoneHold { activity, .. } = &source {
-        turns.activity_clock = Some(activity.clone());
-    }
     let ready_sender = turns.sender.clone();
     // 麦克风离嘴远时声音太小，云端会直接认不出字：送去断句和识别前先自动放大。
     // 录好的 WAV 不放大（测试用的是正常音量）。面板上的音量条看的是放大前的原始声音。
@@ -287,7 +282,6 @@ fn turns_ready(
 struct AudioTurns {
     sender: SyncSender<Audio>,
     activity: Activity,
-    activity_clock: Option<Arc<std::sync::Mutex<Instant>>>,
     sustained: bool,
     encoder: Option<OpusStream>,
     pending: Vec<i16>,
@@ -298,7 +292,6 @@ impl AudioTurns {
         let activity = Activity::with_silence_seconds(silence_seconds)?;
         Ok(Self {
             sender,
-            activity_clock: None,
             sustained: false,
             activity: if denoise {
                 activity.denoised()
@@ -346,9 +339,6 @@ impl AudioTurns {
             ActivityEvent::Voice(pause_ms) => self.send(Audio::Voice(pause_ms))?,
             ActivityEvent::Sustained => {
                 self.sustained = true;
-                if let Some(clock) = &self.activity_clock {
-                    *clock.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                }
             }
             ActivityEvent::Ended => {
                 if !self.pending.is_empty() {
@@ -807,34 +797,27 @@ mod tests {
     }
 
     #[test]
-    fn short_turn_does_not_extend_deadline_or_inherit_previous_speech() {
+    fn short_turn_does_not_inherit_previous_speech() {
         let (sender, input) = mpsc::sync_channel(128);
         let mut audio = AudioTurns::new(sender, 1, false).unwrap();
-        let start = Instant::now() - Duration::from_secs(1);
-        let clock = Arc::new(std::sync::Mutex::new(start));
-        audio.activity_clock = Some(clock.clone());
         audio.accept(&voice()[..1600]).unwrap();
         audio.finish_wave().unwrap();
         assert!(matches!(
             input.try_iter().last(),
             Some(Audio::End { sustained: false })
         ));
-        assert_eq!(*clock.lock().unwrap(), start);
         audio.accept(&voice()).unwrap();
         audio.finish_wave().unwrap();
         assert!(matches!(
             input.try_iter().last(),
             Some(Audio::End { sustained: true })
         ));
-        let last = *clock.lock().unwrap();
-        assert!(last > start);
         audio.accept(&voice()[..1600]).unwrap();
         audio.finish_wave().unwrap();
         assert!(matches!(
             input.try_iter().last(),
             Some(Audio::End { sustained: false })
         ));
-        assert_eq!(*clock.lock().unwrap(), last);
     }
 
     #[test]

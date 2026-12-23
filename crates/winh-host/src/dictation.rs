@@ -4,59 +4,7 @@
 //! 主人 2026-11-24 砍掉了「按住说话、松开结束」，复测时又定：「按住」整个砍掉。
 //! 按下热键什么都不做，松开那一下才算点了一下：按住期间不开始听，也就不会边按着 Alt 边打字，
 //! Typora 这类程序的菜单栏不会被切出来，字也不用等。按热键时还按着别的修饰键算组合键，不算点。
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
-};
-
-/// The hotkey poller owns the deadline. Neither opening a connection nor
-/// waiting for the last transcript may keep the microphone open.
-/// In-flight voice translation pauses the quiet countdown until it finishes.
-pub struct ListenClock {
-    pub activity: Arc<Mutex<Instant>>,
-    busy: AtomicBool,
-    quiet: Duration,
-    limit: Instant,
-}
-
-impl ListenClock {
-    pub fn new(start: Instant, quiet: Duration, maximum: Duration) -> Self {
-        Self {
-            activity: Arc::new(Mutex::new(start)),
-            busy: AtomicBool::new(false),
-            quiet,
-            limit: start + maximum,
-        }
-    }
-
-    pub fn touch(&self, now: Instant) {
-        let mut last = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        *last = (*last).max(now);
-    }
-
-    pub fn set_busy(&self, busy: bool, now: Instant) {
-        if !busy {
-            // Restart the quiet countdown before releasing the hold so the
-            // poller never sees an already-elapsed timestamp right after work ends.
-            self.touch(now);
-        }
-        self.busy.store(busy, Ordering::Release);
-    }
-
-    pub fn expired(&self, now: Instant) -> bool {
-        if now >= self.limit {
-            return true;
-        }
-        if self.busy.load(Ordering::Acquire) {
-            return false;
-        }
-        let last = *self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        now.saturating_duration_since(last) >= self.quiet
-    }
-}
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
@@ -76,8 +24,6 @@ pub enum Input {
     MicClick,
     /// 按了 Esc
     Close,
-    /// 本地空闲或到达最长听写时间，停止录音但让末句正常收尾。
-    Timeout,
     /// 听写那边自己结束了（太久没识别出新字、出错或到最长时间）
     SessionEnded,
 }
@@ -127,7 +73,7 @@ impl Dictation {
                 vec![Effect::Show, Effect::Start]
             }
             (Panel::Listening, Input::Release) => self.stop(),
-            (Panel::Listening, Input::MicClick | Input::Close | Input::Timeout) => self.stop(),
+            (Panel::Listening, Input::MicClick | Input::Close) => self.stop(),
             (Panel::Listening, Input::SessionEnded) => {
                 self.panel = Panel::Hidden;
                 vec![Effect::Hide]
@@ -235,35 +181,6 @@ mod tests {
         assert_eq!(c.1.panel(), Panel::Hidden);
         // 再点一下重新开始
         assert_eq!(c.tap(13000), [Show, Start]);
-    }
-
-    #[test]
-    fn idle_closes_without_a_cloud_callback_but_live_speech_extends_it() {
-        let mut c = Clock::new();
-        c.tap(0);
-        let start = c.0;
-        let idle = ListenClock::new(start, Duration::from_secs(3), Duration::from_secs(8));
-        assert!(!idle.expired(start + Duration::from_millis(2999)));
-        idle.touch(start + Duration::from_secs(2));
-        assert!(!idle.expired(start + Duration::from_secs(3)));
-        assert!(idle.expired(start + Duration::from_secs(5)));
-        assert_eq!(c.at(5000, Timeout), [Finish, Hide]);
-        assert_eq!(c.at(7000, SessionEnded), []);
-        idle.touch(start + Duration::from_secs(7));
-        assert!(idle.expired(start + Duration::from_secs(8)));
-    }
-
-    #[test]
-    fn busy_translation_holds_off_quiet_timeout_and_resets_after_completion() {
-        let start = Instant::now();
-        let clock = ListenClock::new(start, Duration::from_secs(5), Duration::from_secs(60));
-        clock.set_busy(true, start + Duration::from_secs(1));
-        assert!(!clock.expired(start + Duration::from_secs(10)));
-        clock.set_busy(false, start + Duration::from_secs(12));
-        assert!(!clock.expired(start + Duration::from_secs(16)));
-        assert!(clock.expired(start + Duration::from_secs(17)));
-        clock.set_busy(true, start + Duration::from_secs(17));
-        assert!(clock.expired(start + Duration::from_secs(60)));
     }
 
     #[test]

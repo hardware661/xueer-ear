@@ -69,41 +69,78 @@ pub enum PasteError {
 /// 不用猜要等多久——放回得早了，粘贴进去的就成了主人原来剪贴板里的东西（可能是密码）。
 /// 要是别的程序（剪贴板工具）先来取了，之后前台程序再取就看不到了，只能按时间等
 pub fn paste(text: &str, press: &dyn Fn()) -> Result<(), PasteError> {
-    let window = OfferWindow::new().map_err(PasteError::NotPressed)?;
-    let saved = save(window.0).map_err(PasteError::NotPressed)?;
-    OFFER.set(Some(unicode_bytes(text)));
-    TAKEN_BY.set(None);
-    {
-        let _open = Open::new(window.0).map_err(PasteError::NotPressed)?;
-        unsafe {
-            EmptyClipboard();
-            SetClipboardData(CF_UNICODETEXT, ptr::null_mut());
-        }
-        exclude_from_history();
+    paste_chunks(&[text], press, Duration::ZERO).map_err(|(_, err)| err)
+}
+
+/// 在同一次剪贴板保存/还原事务里连续粘贴多个小块（终端流式替换译文用）：
+/// 避免每块重复保存/还原剪贴板造成块间停顿；任一块失败时返回尚未贴出的起始下标，方便回退补打。
+pub fn paste_chunks<S: AsRef<str>>(
+    chunks: &[S],
+    press: &dyn Fn(),
+    gap: Duration,
+) -> Result<(), (usize, PasteError)> {
+    if chunks.is_empty() {
+        return Ok(());
     }
+    let window = OfferWindow::new().map_err(|e| (0, PasteError::NotPressed(e)))?;
+    let saved = save(window.0).map_err(|e| (0, PasteError::NotPressed(e)))?;
     let target = unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
         pid
     };
-    press();
-    let pressed = Instant::now();
-    let outcome = loop {
-        window.pump();
-        match TAKEN_BY.get() {
-            // 取字的窗口不知道是谁（打开剪贴板时没给窗口）也算前台程序
-            Some(pid) if pid == 0 || pid == target => break Ok(()),
-            Some(_) => {
-                while pressed.elapsed() < Duration::from_millis(800) {
-                    window.pump();
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                break Ok(());
+    let mut outcome = Ok(());
+    for (index, chunk) in chunks.iter().enumerate() {
+        OFFER.set(Some(unicode_bytes(chunk.as_ref())));
+        TAKEN_BY.set(None);
+        let opened = (|| {
+            let _open = Open::new(window.0)?;
+            unsafe {
+                EmptyClipboard();
+                SetClipboardData(CF_UNICODETEXT, ptr::null_mut());
             }
-            None if pressed.elapsed() >= Duration::from_secs(2) => break Err(PasteError::NotTaken),
-            None => std::thread::sleep(Duration::from_millis(5)),
+            exclude_from_history();
+            Ok::<(), String>(())
+        })();
+        if let Err(reason) = opened {
+            outcome = Err((
+                index,
+                if index == 0 {
+                    PasteError::NotPressed(reason)
+                } else {
+                    PasteError::NotTaken
+                },
+            ));
+            break;
         }
-    };
+        press();
+        let pressed = Instant::now();
+        let step = loop {
+            window.pump();
+            match TAKEN_BY.get() {
+                // 取字的窗口不知道是谁（打开剪贴板时没给窗口）也算前台程序
+                Some(pid) if pid == 0 || pid == target => break Ok(()),
+                Some(_) => {
+                    while pressed.elapsed() < Duration::from_millis(800) {
+                        window.pump();
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    break Ok(());
+                }
+                None if pressed.elapsed() >= Duration::from_secs(2) => {
+                    break Err((index, PasteError::NotTaken));
+                }
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        if let Err(err) = step {
+            outcome = Err(err);
+            break;
+        }
+        if !gap.is_zero() && index + 1 < chunks.len() {
+            std::thread::sleep(gap);
+        }
+    }
     OFFER.set(None);
     // 前台程序取完字可能还开着剪贴板：放不回去就隔一会儿再试，最多两三秒
     let mut restored = restore(window.0, &saved);

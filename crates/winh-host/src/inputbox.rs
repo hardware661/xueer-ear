@@ -15,10 +15,10 @@ use xueer_ear_textflow::VoiceCommand;
 
 /// 输入框里最多整框翻多少字：再多就不整框换了（打字要很久，也可能是一整篇文档）
 pub const MAX_CHARS: usize = 2000;
-/// 终端里译文超过这个字数就走括号粘贴（Ctrl+Shift+V），避免几百次单字渲染把 Gemini CLI 这类 TUI 卡住
+/// 终端里译文超过这个字数就走流式括号粘贴（Ctrl+Shift+V），避免几百次单字渲染把 Gemini CLI 这类 TUI 卡住
 const TERMINAL_PASTE_MIN_CHARS: usize = 40;
-/// 终端分块粘贴的单片上限（严格低于 Gemini CLI 的 500 字长粘贴折叠阈值）
-const TERMINAL_PASTE_CHUNK_CHARS: usize = 400;
+/// 终端流式粘贴的每步字数：既呈连贯流式刷出，又远低于 Gemini CLI 的 500 字长粘贴折叠阈值
+const TERMINAL_PASTE_CHUNK_CHARS: usize = 40;
 
 /// 读到的整个输入框
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,9 +134,10 @@ impl BoxText {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut keys = self.clear();
             if text.chars().count() > TERMINAL_PASTE_MIN_CHARS {
-                for chunk in split_terminal_paste(&text, TERMINAL_PASTE_CHUNK_CHARS) {
-                    keys.push(Key::TerminalPaste(chunk));
-                }
+                keys.push(Key::TerminalPaste(split_terminal_paste(
+                    &text,
+                    TERMINAL_PASTE_CHUNK_CHARS,
+                )));
             } else {
                 keys.push(Key::Text(text.clone()));
             }
@@ -950,15 +951,10 @@ mod tests {
             .keys
             .iter()
             .all(|k| !matches!(k, Key::Backspace(n) if *n > 1)));
-        let pastes: Vec<&str> = change
-            .keys
-            .iter()
-            .filter_map(|k| match k {
-                Key::TerminalPaste(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(pastes.len() >= 2, "长译文应分块粘贴：{pastes:?}");
+        let Some(Key::TerminalPaste(pastes)) = change.keys.last() else {
+            panic!("长译文应走单次事务流式粘贴：{:?}", change.keys);
+        };
+        assert!(pastes.len() >= 10, "长译文应切成小步长流式粘贴：{pastes:?}");
         assert!(
             pastes
                 .iter()
