@@ -17,8 +17,8 @@ use xueer_ear_textflow::VoiceCommand;
 pub const MAX_CHARS: usize = 2000;
 /// 终端里译文超过这个字数就走流式括号粘贴（Ctrl+Shift+V），避免几百次单字渲染把 Gemini CLI 这类 TUI 卡住
 const TERMINAL_PASTE_MIN_CHARS: usize = 40;
-/// 终端流式粘贴的每步字数：既呈连贯流式刷出，又远低于 Gemini CLI 的 500 字长粘贴折叠阈值
-const TERMINAL_PASTE_CHUNK_CHARS: usize = 40;
+/// 终端分块粘贴的单片上限：严格低于 Gemini CLI 的 500 字长粘贴折叠阈值，同时把重排次数压到最少
+const TERMINAL_PASTE_CHUNK_CHARS: usize = 400;
 
 /// 读到的整个输入框
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -952,9 +952,9 @@ mod tests {
             .iter()
             .all(|k| !matches!(k, Key::Backspace(n) if *n > 1)));
         let Some(Key::TerminalPaste(pastes)) = change.keys.last() else {
-            panic!("长译文应走单次事务流式粘贴：{:?}", change.keys);
+            panic!("长译文应走单次事务分块粘贴：{:?}", change.keys);
         };
-        assert!(pastes.len() >= 10, "长译文应切成小步长流式粘贴：{pastes:?}");
+        assert!(pastes.len() >= 2, "长译文应按 400 字上限分块粘贴：{pastes:?}");
         assert!(
             pastes
                 .iter()

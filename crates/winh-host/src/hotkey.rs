@@ -1421,7 +1421,7 @@ fn try_send_keys(keys: &[Key]) -> Result<(), String> {
                     ctrl_shift_v.push(key(VK_CONTROL, 0, KEYEVENTF_KEYUP));
                     flush(&mut ctrl_shift_v);
                 };
-                match crate::clipboard::paste_chunks(chunks, &press, Duration::from_millis(15)) {
+                match crate::clipboard::paste_chunks(chunks, &press, Duration::ZERO) {
                     Ok(()) => {}
                     Err((from, crate::clipboard::PasteError::NotPressed(reason))) => {
                         eprintln!("终端没法粘贴（{reason}），改成打字");

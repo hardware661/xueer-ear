@@ -6,8 +6,8 @@
 ## 2026-12-24 · 回退轮询强收起回归 + 终端长译文单事务流式粘贴（本机已更新）
 
 - 静音自动收起部分回退 `247835f`（`crates/winh-host/src/dictation.rs`、`hotkey.rs`、`crates/backend/src/engine.rs`）：移除轮询线程的 `ListenClock` 与 `Input::Timeout` 强制收起，恢复原先由 `record()` 的 `Event::Progress` 驱动 `quiet_stop` 与 `max_listen`，并加上 `translation.is_none()` 保护与翻译完成/作废后重置 `last_text`——云端收尾、自动整理定稿、备用重试与长文翻译期间都不会再半路收起面板；保留 `247835f` 里的 3 秒/5 秒选项、短促杂音无字不误报（`ActivityEvent::Sustained` / `empty_notice`）与出字后才播报切通道提示。
-- 终端长译文改为单次剪贴板事务流式括号粘贴（`crates/winh-host/src/clipboard.rs`、`typing.rs`、`inputbox.rs`、`hotkey.rs`）：清空保留按可见行数发 `Ctrl+U`（`Key::ClearLine`）；超过 40 字的终端译文改为 `Key::TerminalPaste(Vec<String>)`，每块 ≤40 字、在同一次剪贴板保存/还原里以 15 ms 间隔连续发 `Ctrl+Shift+V`（`clipboard::paste_chunks`），既呈连贯流式刷出、又避开 Gemini CLI 单字重排卡顿与 500 字折叠阈值，任一块失败仅回退补打剩余片段。
-- 验证：WSL 六包 324 通过、0 失败、2 忽略；Windows MSVC 全量 388 通过、0 失败、2 忽略；Windows release 构建完成，已备份并替换本机 `xueer-ear-host.exe`，重启后核对 SHA-256 一致且双进程运行正常。主人已在 Gemini CLI 真机实测通过，本次改动已推送 GitHub `origin/main`。
+- 终端长译文改为单次剪贴板事务分块括号粘贴（`crates/winh-host/src/clipboard.rs`、`typing.rs`、`inputbox.rs`、`hotkey.rs`）：清空保留按可见行数发 `Ctrl+U`（`Key::ClearLine`）；超过 40 字的终端译文改为 `Key::TerminalPaste(Vec<String>)`，每块 ≤400 字（低于 Gemini CLI 500 字折叠线）、在同一次剪贴板保存/还原里以 0 ms 间隔连续发 `Ctrl+Shift+V`（`clipboard::paste_chunks`），既压低重排次数保证速度，又省掉块间重复存取剪贴板的停顿，任一块失败仅回退补打剩余片段。
+- 验证：WSL 六包 324 通过、0 失败、2 忽略；Windows MSVC 全量 388 通过、0 失败、2 忽略；Windows release 构建完成，已备份并替换本机 `xueer-ear-host.exe`，重启后核对 SHA-256 一致且双进程运行正常，已推送 GitHub `origin/main`。
 
 ## 2026-12-23 · 适配 Gemini CLI 终端输入框（本机已更新）
 
