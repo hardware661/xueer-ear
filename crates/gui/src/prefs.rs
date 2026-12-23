@@ -438,7 +438,7 @@ pub fn translate_choices(
         ),
         (
             NOTHING,
-            "终端里只认 Claude Code、Codex 的输入框".to_owned(),
+            "终端里只认 Claude Code、Codex、Gemini CLI 的输入框".to_owned(),
             false,
         ),
         separator(),

@@ -6,7 +6,7 @@
 
 **Tap Right Alt, speak, and the words stream into the cursor as you talk.**
 
-Chinese voice typing for Windows 11. It also works in terminal apps such as Claude Code and Codex.<br>
+Chinese voice typing for Windows 11. It also works in terminal apps such as Claude Code, Codex and Gemini CLI.<br>
 Recognition runs on Doubao Input Method's cloud service, with WeChat Input Method as an automatic backup: no model download, no sign-in, and the installer is about 4 MB.
 
 [![Release](https://img.shields.io/github/v/release/hardware661/xueer-ear)](https://github.com/hardware661/xueer-ear/releases/latest)
@@ -29,7 +29,7 @@ Recognition runs on Doubao Input Method's cloud service, with WeChat Input Metho
 ## What it does
 
 - Streaming dictation: text appears at the cursor while you are still talking. When you pause, the sentence is cleaned up (filler words, numbers, hotwords) and dictation keeps going.
-- Works in terminals: one session can last 30 minutes. In the Claude Code and Codex prompt, voice commands can delete text and translate the whole prompt.
+- Works in terminals: one session can last 30 minutes. In the Claude Code, Codex and Gemini CLI prompt, voice commands can delete text and translate the whole prompt.
 - No model download: recognition uses Doubao Input Method's cloud service with WeChat Input Method as the backup (or the other way round); a sentence the main service fails on is resent to the other one automatically. Nothing heavy runs on your PC, and you need neither app installed nor an account.
 - Works next to a fan: steady background noise (fans, air conditioning) is filtered out before Xueer Ear decides where a sentence ends. In a noisy room it switches to WeChat as the main service, which recognized fan-noise speech better in our tests.
 - Voice commands: pause, say "删除" (delete), "全部删除" (delete all) or "翻译成英文" (translate into English) on its own, pause again, and it runs. Each command has exactly one phrase and acts on the whole input box.
@@ -94,7 +94,7 @@ How the input box is read:
 | --- | --- |
 | Notepad, browser text fields | Windows UI Automation, no clipboard |
 | WeChat and other apps UI Automation cannot read | Select all and copy, then restore your clipboard |
-| Claude Code and Codex in Windows Terminal | Read the terminal screen and find the prompt lines |
+| Claude Code, Codex and Gemini CLI in Windows Terminal | Read the terminal screen and find the prompt lines |
 
 Terminals with no recognizable prompt (a plain shell), code editors and web terminals are left alone with a short notice.
 

@@ -3,7 +3,7 @@
 //! 怎么读整个框：
 //! - 普通输入框（记事本、浏览器里的）：UI 自动化读值模式或编辑框的文字模式，不碰剪贴板；
 //! - 读不到的（微信 4 是 Qt，读不到）：全选、复制，读完马上把剪贴板还原，再按 Ctrl+End 取消选中；
-//! - 终端（Windows Terminal）：读屏幕上看得见的字和光标位置，认出 Claude Code、Codex 的输入框那几行。
+//! - 终端（Windows Terminal）：读屏幕上看得见的字和光标位置，认出 Claude Code、Codex、Gemini CLI 的输入框那几行。
 //!
 //! 读到之后怎么改（纯逻辑，可在 WSL 测）：
 //! - 删除：光标挪到最后，按语音段或手打分隔撤回末段（末尾的空白一起删）；
@@ -248,12 +248,13 @@ pub fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// 从终端屏幕上认出光标所在的输入框（Claude Code、Codex）。`lines` 是屏幕上看得见的每一行，
+/// 从终端屏幕上认出光标所在的输入框（Claude Code、Codex、Gemini CLI）。`lines` 是屏幕上看得见的每一行，
 /// 光标在第 `caret_line` 行第 `caret_column` 个字（按字数）。认不出返回 None。
 ///
 /// - Claude Code：上下两条「─」横线夹着，第一行以「❯」开头（老版本外面还有「│」边框、提示符是「>」）；
 /// - Codex：上下是空行，第一行以「›」开头；
-/// - 接着的行缩进两格。
+/// - Gemini CLI：上下是半块线「▄」「▀」（或横线「─」），左侧缩进 1 格、第一行以「>」「*」「!」开头，续行缩进 3 格；
+/// - Claude Code / Codex 接着的行缩进两格。
 ///
 /// 分不清自动折行和真换行，几行一律接成一段：中文接中文不加空格，别的加一个空格。
 /// 光标在第一个字前面、框里却有字的，多半是没输入时的灰色提示语，当成空框（删不到、也不会翻）
@@ -265,19 +266,19 @@ pub fn terminal_box(lines: &[String], caret_line: usize, caret_column: usize) ->
     let mut top = None;
     for i in (caret_line.saturating_sub(40)..=caret_line).rev() {
         let line = unframed(&lines[i]);
-        if prompt_rest(line, above(i)).is_some() {
-            top = Some(i);
+        if let Some((_, indent)) = prompt_rest(line, above(i)) {
+            top = Some((i, indent));
             break;
         }
         if is_rule(&lines[i]) || (i != caret_line && line.trim().is_empty()) {
             return None;
         }
     }
-    let top = top?;
+    let (top, indent) = top?;
     let mut bottom = top;
     while bottom + 1 < lines.len() {
         let line = unframed(&lines[bottom + 1]);
-        if is_rule(&lines[bottom + 1]) || line.trim().is_empty() || !line.starts_with("  ") {
+        if is_rule(&lines[bottom + 1]) || line.trim().is_empty() || !line.starts_with(indent) {
             break;
         }
         bottom += 1;
@@ -291,9 +292,9 @@ pub fn terminal_box(lines: &[String], caret_line: usize, caret_column: usize) ->
         let raw = lines[i].as_str();
         let line = unframed(raw);
         let body = if i == top {
-            prompt_rest(line, above(i))?
+            prompt_rest(line, above(i))?.0
         } else {
-            line.strip_prefix("  ").unwrap_or(line)
+            line.strip_prefix(indent).unwrap_or(line)
         };
         // 正文在这一行里从第几个字开始（前面是边框、提示符、缩进）
         let offset = raw[..body.as_ptr() as usize - raw.as_ptr() as usize]
@@ -335,30 +336,48 @@ fn unframed(line: &str) -> &str {
     inner.trim_end().strip_suffix('│').unwrap_or(inner)
 }
 
-/// 输入框第一行：「❯」「›」开头（「>」要求上一行是横线、边框或空行），返回提示符后面的正文
-fn prompt_rest<'a>(line: &'a str, above: Option<&str>) -> Option<&'a str> {
-    let mut chars = line.chars();
-    let marker = chars.next()?;
-    let ok = match marker {
-        '❯' | '›' => true,
-        '>' => above.is_none_or(|up| is_rule(up) || unframed(up).trim().is_empty()),
-        _ => false,
+/// 输入框第一行：
+/// - Claude Code / Codex：「❯」「›」开头（「>」要求上一行是横线、边框或空行），续行缩进 2 格；
+/// - Gemini CLI：带 1 格左边距且上一行是框线，提示符「>」「*」「!」，续行缩进 3 格。
+/// 返回提示符后面的正文和续行缩进前缀
+fn prompt_rest<'a>(line: &'a str, above: Option<&str>) -> Option<(&'a str, &'static str)> {
+    let (rest, indent) = if let Some(padded) = line.strip_prefix(' ') {
+        if !above.is_some_and(is_rule) {
+            return None;
+        }
+        let mut chars = padded.chars();
+        if !matches!(chars.next()?, '>' | '*' | '!') {
+            return None;
+        }
+        (chars.as_str(), "   ")
+    } else {
+        let mut chars = line.chars();
+        let marker = chars.next()?;
+        let ok = match marker {
+            '❯' | '›' => true,
+            '>' => above.is_none_or(|up| is_rule(up) || unframed(up).trim().is_empty()),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+        (chars.as_str(), "  ")
     };
-    if !ok {
-        return None;
-    }
-    let rest = chars.as_str();
-    match rest.chars().next() {
-        None => Some(""),
-        Some(' ' | '\u{a0}') => Some(&rest[rest.chars().next()?.len_utf8()..]),
-        Some(_) => None,
-    }
+    let body = match rest.chars().next() {
+        None => "",
+        Some(' ' | '\u{a0}') => &rest[rest.chars().next()?.len_utf8()..],
+        Some(_) => return None,
+    };
+    Some((body, indent))
 }
 
-/// 整行都是框线（「─」「╭」「╰」这类）
+/// 整行都是框线（制表框线「─」「╭」「╰」这类，或 Gemini CLI 的半块框线「▄」「▀」）
 fn is_rule(line: &str) -> bool {
     let line = line.trim();
-    !line.is_empty() && line.chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+    !line.is_empty()
+        && (line.chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+            || line.chars().all(|c| c == '\u{2584}')
+            || line.chars().all(|c| c == '\u{2580}'))
 }
 
 /// 读焦点所在的整个输入框。`terminal`：前台是终端；`press` 发按键（读不到的程序要全选、复制）；
@@ -367,8 +386,9 @@ fn is_rule(line: &str) -> bool {
 pub fn read(terminal: bool, press: &dyn Fn(&[Key]), owner: usize) -> Result<BoxText, String> {
     if terminal {
         let (lines, line, column) = terminal_screen().ok_or("读不到终端屏幕上的字".to_owned())?;
-        return terminal_box(&lines, line, column)
-            .ok_or_else(|| "没认出终端里的输入框（只认 Claude Code、Codex）".to_owned());
+        return terminal_box(&lines, line, column).ok_or_else(|| {
+            "没认出终端里的输入框（只认 Claude Code、Codex、Gemini CLI）".to_owned()
+        });
     }
     match edit_text() {
         Some(Ok(text)) => Ok(BoxText {
@@ -805,6 +825,52 @@ mod tests {
         // 「>」开头的普通输出不算（上一行不是横线或空行）
         let lines = screen(&["引用如下：", "> 这是一句引用"]);
         assert_eq!(terminal_box(&lines, 1, 4), None);
+        // 缩进的普通列表或引用不算（上一行不是框线）
+        let lines = screen(&["", " * 普通列表项", ""]);
+        assert_eq!(terminal_box(&lines, 1, 6), None);
+        let lines = screen(&["", " > 普通缩进引用", ""]);
+        assert_eq!(terminal_box(&lines, 1, 6), None);
+    }
+
+    // Gemini CLI：默认用半块框线「▄」「▀」夹着，paddingX=1，提示符「>」「*」（YOLO）「!」（Shell），续行缩进 3 格
+    #[test]
+    fn a_gemini_cli_prompt_is_found_with_half_block_rules_and_three_space_indent() {
+        let lines = screen(&[
+            "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+            " * 帮我把这个仓库推到 GitHub 上，然后打一个新  ",
+            "   的标签。                                ",
+            "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+        ]);
+        // 光标在续行末尾（3 格缩进 + 4 个字 = 7）
+        let b = terminal_box(&lines, 2, 7).unwrap();
+        assert_eq!(b.text, "帮我把这个仓库推到 GitHub 上，然后打一个新的标签。");
+        assert_eq!(b.caret, Some(b.text.graphemes(true).count()));
+        assert_eq!(b.kind, Kind::Terminal);
+        let change = b.replace("Push this repo to GitHub\nand tag it.");
+        assert_eq!(
+            change.keys.last(),
+            Some(&Key::Text("Push this repo to GitHub and tag it.".into()))
+        );
+        // 光标在第一行中间（3 格前缀 + 2 个字 = 5）
+        let b = terminal_box(&lines, 1, 5).unwrap();
+        assert_eq!(b.caret, Some(2));
+        // 普通模式「>」、NO_COLOR 横线「─」、Shell 模式「!」
+        let normal = screen(&["────", " > Hello world", "   again", "────"]);
+        let b = terminal_box(&normal, 2, 8).unwrap();
+        assert_eq!(b.text, "Hello world again");
+        assert_eq!(b.caret, Some(b.text.chars().count()));
+        let shell = screen(&["▄▄▄▄", " ! ls -la", "▀▀▀▀"]);
+        let b = terminal_box(&shell, 1, 9).unwrap();
+        assert_eq!(b.text, "ls -la");
+        // 空框占位符（光标在 col=3，即提示符后第一个字前面）
+        let empty = screen(&[
+            "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+            " *   Type your message or @path/to/file ",
+            "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+        ]);
+        let b = terminal_box(&empty, 1, 3).unwrap();
+        assert_eq!(b.text, "");
+        assert!(b.delete(VoiceCommand::DeleteAll).is_err());
     }
 }
 

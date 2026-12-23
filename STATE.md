@@ -3,6 +3,12 @@
 > 任何 AI 接手先读这里；每次会话收尾在最上面追加一节（最新在上），写清做了什么、验证了什么、还差什么。
 > 计划原文：主人桌面 `雪耳xueer-ear计划-v1.md`（v1.1）。
 
+## 2026-12-23 · 适配 Gemini CLI 终端输入框（本机已更新）
+
+- 终端整框读取（`crates/winh-host/src/inputbox.rs`）新增 Gemini CLI 适配：`is_rule` 支持半块框线 `▄`/`▀`（TrueColor `HalfLinePaddedBox`）与横线 `─`（`NO_COLOR`）；`prompt_rest` 识别带 1 格 `paddingX` 且上一行是框线的 ` > ` / ` * `（YOLO）/ ` ! `（Shell）提示符，并将续行缩进按实际提示符宽度（Gemini CLI 3 格、Claude Code / Codex 2 格）剥离；保留空框占位符光标归零判定及普通缩进列表/引用防误伤。
+- 同步更新读框失败提示文案、翻译菜单说明（`crates/gui/src/prefs.rs`）与中英文 README。
+- 验证：WSL 六包 324 通过、0 失败、2 忽略；Windows MSVC 全量 388 通过、0 失败、2 忽略（含新增 Gemini CLI 单行/多行/模式/空框/反向防护用例）；Windows release 构建完成。已备份旧版并替换本机 `xueer-ear.exe`、`xueer-ear-host.exe`，重启后核对 SHA-256 一致且双进程运行正常。未做真机麦克风语音指令实测；未推送 GitHub（公开仓推送前需主人确认）。
+
 ## 2026-12-23 · 电脑播报与听写接力
 
 - 电脑播报和雪耳共用当前登录会话内的调音互斥量。听写仍立即开麦；后台等播报恢复原音量后才开始调低，恢复完成才交出控制权。提前结束会取消等待。单独安装雪耳照常工作。
