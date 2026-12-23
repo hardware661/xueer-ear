@@ -117,26 +117,35 @@ pub(crate) fn duck_others(settings: &Settings) -> DuckGuard {
         return DuckGuard(None);
     }
     let path = data_dir().join("ducking.txt");
-    DuckGuard(Some(std::thread::spawn(
-        move || match xueer_ear_audio::duck::Ducking::start(&path) {
-            Ok(ducking) => Some(ducking),
-            Err(error) => {
-                eprintln!("调小别的声音失败：{error}");
-                None
+    let (stop, stopped) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        // The local speaker stops on dictation. Let it restore the volume
+        // first; never multiply its 20% by another 20%. Don't block capture.
+        let Some(_permit) = crate::control::MixPermit::acquire(r"Local\Xueer.AudioDuck", &stopped)
+        else {
+            return;
+        };
+        if stopped.try_recv().is_ok() {
+            return;
+        }
+        match xueer_ear_audio::duck::Ducking::start(&path) {
+            Ok(ducking) => {
+                let _ = stopped.recv();
+                drop(ducking);
             }
-        },
-    )))
+            Err(error) => eprintln!("调小别的声音失败：{error}"),
+        }
+    });
+    DuckGuard(Some((stop, worker)))
 }
 
-pub(crate) struct DuckGuard(
-    Option<std::thread::JoinHandle<Option<xueer_ear_audio::duck::Ducking>>>,
-);
+pub(crate) struct DuckGuard(Option<(mpsc::Sender<()>, JoinHandle<()>)>);
 
 impl Drop for DuckGuard {
     fn drop(&mut self) {
-        if let Some(worker) = self.0.take() {
-            // 调小那一步做完以后，连同 Ducking 一起丢掉：Ducking 丢掉时恢复音量
-            drop(worker.join());
+        if let Some((stop, worker)) = self.0.take() {
+            let _ = stop.send(());
+            let _ = worker.join();
         }
     }
 }

@@ -352,7 +352,7 @@ Windows 11 的中文语音输入。Claude Code、Codex 这类终端程序里也�
 
 读的时候不要锁文件。`updated_ms` 超过 15 秒没变，说明后台没在跑，按「没在听写」处理。
 
-[雪儿 speaker](https://github.com/hardware661/xueer-speaker#和雪耳一起用你说话时先不出声) 就是这样用的：你用雪耳说话时，它先不出声，这一轮结束再按顺序念。
+[雪儿 speaker](https://github.com/hardware661/xueer-speaker#和雪耳一起用你说话时先不出声) 就是这样用的：你用雪耳说话时，它先不出声，这一轮结束再按顺序念。两者同时安装时，先让播报恢复音量，再由听写接手，不会连续调小两次。
 
 ## 开发
 

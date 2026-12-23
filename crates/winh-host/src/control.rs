@@ -8,10 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    },
     System::Threading::{
-        CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, OpenEventW, ResetEvent,
-        SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+        CREATE_NO_WINDOW, CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, ReleaseMutex,
+        ResetEvent, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
     },
 };
 
@@ -177,4 +180,58 @@ pub fn command() -> Result<bool> {
         }
         _ => Ok(false),
     }
+}
+
+/// Shared with xueer-speaker-pc. A Windows mutex must be released by
+/// its owning thread, after that thread has restored the previous levels.
+pub(crate) struct MixPermit(HANDLE);
+
+impl MixPermit {
+    pub fn acquire(name: &str, stopped: &std::sync::mpsc::Receiver<()>) -> Option<Self> {
+        let handle = unsafe { CreateMutexW(ptr::null(), 0, wide(name).as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        while matches!(
+            stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ) {
+            match unsafe { WaitForSingleObject(handle, 25) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => return Some(Self(handle)),
+                WAIT_TIMEOUT => continue,
+                _ => break,
+            }
+        }
+        unsafe {
+            CloseHandle(handle);
+        }
+        None
+    }
+}
+
+impl Drop for MixPermit {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[test]
+fn speaker_and_ear_never_own_the_mix_at_the_same_time() {
+    let name = format!("Local\\Xueer.AudioDuck.Test.{}", std::process::id());
+    let (_keep, rx) = std::sync::mpsc::channel();
+    let speaker = MixPermit::acquire(&name, &rx).unwrap();
+    let (tx, done) = std::sync::mpsc::channel();
+    let other = name.clone();
+    let worker = std::thread::spawn(move || {
+        let (_keep, rx) = std::sync::mpsc::channel();
+        let _ear = MixPermit::acquire(&other, &rx).unwrap();
+        tx.send(()).unwrap();
+    });
+    assert!(done.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(speaker);
+    done.recv_timeout(Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
 }
