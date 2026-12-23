@@ -5,14 +5,19 @@
 //! 按下热键什么都不做，松开那一下才算点了一下：按住期间不开始听，也就不会边按着 Alt 边打字，
 //! Typora 这类程序的菜单栏不会被切出来，字也不用等。按热键时还按着别的修饰键算组合键，不算点。
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 /// The hotkey poller owns the deadline. Neither opening a connection nor
 /// waiting for the last transcript may keep the microphone open.
+/// In-flight voice translation pauses the quiet countdown until it finishes.
 pub struct ListenClock {
     pub activity: Arc<Mutex<Instant>>,
+    busy: AtomicBool,
     quiet: Duration,
     limit: Instant,
 }
@@ -21,6 +26,7 @@ impl ListenClock {
     pub fn new(start: Instant, quiet: Duration, maximum: Duration) -> Self {
         Self {
             activity: Arc::new(Mutex::new(start)),
+            busy: AtomicBool::new(false),
             quiet,
             limit: start + maximum,
         }
@@ -31,9 +37,24 @@ impl ListenClock {
         *last = (*last).max(now);
     }
 
+    pub fn set_busy(&self, busy: bool, now: Instant) {
+        if !busy {
+            // Restart the quiet countdown before releasing the hold so the
+            // poller never sees an already-elapsed timestamp right after work ends.
+            self.touch(now);
+        }
+        self.busy.store(busy, Ordering::Release);
+    }
+
     pub fn expired(&self, now: Instant) -> bool {
+        if now >= self.limit {
+            return true;
+        }
+        if self.busy.load(Ordering::Acquire) {
+            return false;
+        }
         let last = *self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        now >= self.limit || now.saturating_duration_since(last) >= self.quiet
+        now.saturating_duration_since(last) >= self.quiet
     }
 }
 
@@ -230,6 +251,19 @@ mod tests {
         assert_eq!(c.at(7000, SessionEnded), []);
         idle.touch(start + Duration::from_secs(7));
         assert!(idle.expired(start + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn busy_translation_holds_off_quiet_timeout_and_resets_after_completion() {
+        let start = Instant::now();
+        let clock = ListenClock::new(start, Duration::from_secs(5), Duration::from_secs(60));
+        clock.set_busy(true, start + Duration::from_secs(1));
+        assert!(!clock.expired(start + Duration::from_secs(10)));
+        clock.set_busy(false, start + Duration::from_secs(12));
+        assert!(!clock.expired(start + Duration::from_secs(16)));
+        assert!(clock.expired(start + Duration::from_secs(17)));
+        clock.set_busy(true, start + Duration::from_secs(17));
+        assert!(clock.expired(start + Duration::from_secs(60)));
     }
 
     #[test]

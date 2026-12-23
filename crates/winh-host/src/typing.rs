@@ -20,9 +20,13 @@ pub enum Key {
     End,
     /// 往右挪光标若干个字（终端的输入框里挪到最后）
     Right(usize),
+    /// Ctrl+U：终端里清空当前逻辑行到行首（比逐字退格快得多，空行无副作用）
+    ClearLine,
     /// 整段粘贴（多行的译文：一个字一个字打，换行在微信里就是回车，会直接发出去）。
     /// 先存下主人的剪贴板，粘贴完放回去
     Paste(String),
+    /// 终端里的整段粘贴（Ctrl+Shift+V 触发括号粘贴，按块发免得触发长粘贴折叠；失败自动回退打字）
+    TerminalPaste(String),
 }
 
 /// 记着刚打出去的上一句：终端里下一句要按它补分隔（「，」或空格）
@@ -293,12 +297,19 @@ pub fn apply_keys(doc: &mut String, keys: &[Key]) {
     use unicode_segmentation::UnicodeSegmentation;
     for key in keys {
         match key {
-            Key::Text(text) | Key::Paste(text) => doc.push_str(text),
+            Key::Text(text) | Key::Paste(text) | Key::TerminalPaste(text) => doc.push_str(text),
             Key::Enter => doc.push('\n'),
             Key::Backspace(count) => {
                 let keep = doc.graphemes(true).count().saturating_sub(*count);
                 let cut: usize = doc.graphemes(true).take(keep).map(str::len).sum();
                 doc.truncate(cut);
+            }
+            Key::ClearLine => {
+                if let Some(pos) = doc.rfind('\n') {
+                    doc.truncate(pos + 1);
+                } else {
+                    doc.clear();
+                }
             }
             // 攒着的字只有这一份，全选后接着打的字就是替换它
             Key::SelectAll => doc.clear(),

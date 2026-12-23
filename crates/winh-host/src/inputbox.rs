@@ -15,6 +15,10 @@ use xueer_ear_textflow::VoiceCommand;
 
 /// 输入框里最多整框翻多少字：再多就不整框换了（打字要很久，也可能是一整篇文档）
 pub const MAX_CHARS: usize = 2000;
+/// 终端里译文超过这个字数就走括号粘贴（Ctrl+Shift+V），避免几百次单字渲染把 Gemini CLI 这类 TUI 卡住
+const TERMINAL_PASTE_MIN_CHARS: usize = 40;
+/// 终端分块粘贴的单片上限（严格低于 Gemini CLI 的 500 字长粘贴折叠阈值）
+const TERMINAL_PASTE_CHUNK_CHARS: usize = 400;
 
 /// 读到的整个输入框
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +28,8 @@ pub struct BoxText {
     /// 光标前面有几个字（按字形数）；不知道是 None
     pub caret: Option<usize>,
     pub kind: Kind,
+    /// 终端屏幕上占了多少可见行（非终端固定为 1）
+    pub rows: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,12 +127,19 @@ impl BoxText {
         }
     }
 
-    /// 整框换成 `text`（译文）。终端里回车就是提交，译文并成一行打；别的程序里多行的译文整段粘贴
+    /// 整框换成 `text`（译文）。终端里回车就是提交，译文并成一行（长文分块走括号粘贴，避免几百次单字渲染卡顿）；
+    /// 别的程序里多行的译文整段粘贴
     pub fn replace(&self, text: &str) -> Change {
         if self.kind == Kind::Terminal {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut keys = self.clear();
-            keys.push(Key::Text(text.clone()));
+            if text.chars().count() > TERMINAL_PASTE_MIN_CHARS {
+                for chunk in split_terminal_paste(&text, TERMINAL_PASTE_CHUNK_CHARS) {
+                    keys.push(Key::TerminalPaste(chunk));
+                }
+            } else {
+                keys.push(Key::Text(text.clone()));
+            }
             return Change { keys, after: text };
         }
         let text = normalize(text);
@@ -160,15 +173,46 @@ impl BoxText {
     /// 清空整个框
     fn clear(&self) -> Vec<Key> {
         match self.kind {
-            // 终端没有全选：挪到最后按字数退格。认出来的换行可能是自动折行（不占字），多退几下也删不到框外
+            // 终端没有全选：挪到最后后按可见行数用 Ctrl+U 清行（空行无副作用；有真换行时退格拼回上一行再清），
+            // 避免几百次逐字退格把 Gemini CLI 这类 TUI 拖卡
             Kind::Terminal => {
                 let mut keys = self.to_end();
-                keys.push(Key::Backspace(self.text.graphemes(true).count() + 2));
+                keys.push(Key::ClearLine);
+                for _ in 1..self.rows.max(1) {
+                    keys.push(Key::Backspace(1));
+                    keys.push(Key::ClearLine);
+                }
                 keys
             }
             _ => vec![Key::SelectAll, Key::Backspace(1)],
         }
     }
+}
+
+/// 把长译文切成不超过 `max_chars` 字的片段，尽量在空格处断开，拼接后与原文完全一致
+fn split_terminal_paste(text: &str, max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    let mut last_space_end = None;
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        count += 1;
+        if ch.is_whitespace() {
+            last_space_end = Some(end);
+        }
+        if count == max_chars && end < text.len() {
+            let cut = last_space_end.filter(|&s| s > start).unwrap_or(end);
+            chunks.push(text[start..cut].to_string());
+            start = cut;
+            count = text[start..end].chars().count();
+            last_space_end = None;
+        }
+    }
+    if start < text.len() {
+        chunks.push(text[start..].to_string());
+    }
+    chunks
 }
 
 /// 没有匹配的听写段时，按句末标点、换行和空格计算最后一段的字形数。
@@ -324,6 +368,7 @@ pub fn terminal_box(lines: &[String], caret_line: usize, caret_column: usize) ->
         text,
         caret,
         kind: Kind::Terminal,
+        rows: bottom - top + 1,
     })
 }
 
@@ -395,6 +440,7 @@ pub fn read(terminal: bool, press: &dyn Fn(&[Key]), owner: usize) -> Result<BoxT
             text,
             caret: None,
             kind: Kind::Edit,
+            rows: 1,
         }),
         Some(Err(reason)) => Err(reason),
         None => copied(press, owner),
@@ -594,6 +640,7 @@ fn copied(press: &dyn Fn(&[Key]), owner: usize) -> Result<BoxText, String> {
         text: normalize(&text),
         caret: None,
         kind: Kind::Copied,
+        rows: 1,
     })
     .ok_or_else(|| "没读到输入框里的字".to_owned())
 }
@@ -607,6 +654,7 @@ mod tests {
             text: text.into(),
             caret: None,
             kind: Kind::Edit,
+            rows: 1,
         }
     }
 
@@ -721,6 +769,7 @@ mod tests {
                 text: "第一段。\n第二段。".into(),
                 caret: None,
                 kind,
+                rows: 1,
             };
             let change = b.replace("First.\r\nSecond.");
             assert_eq!(
@@ -765,8 +814,14 @@ mod tests {
         let total = b.text.graphemes(true).count();
         assert_eq!(
             change.keys,
-            [Key::Right(total - 2), Key::Backspace(total + 2)]
+            [
+                Key::Right(total - 2),
+                Key::ClearLine,
+                Key::Backspace(1),
+                Key::ClearLine
+            ]
         );
+        assert_eq!(apply(&b.text, &change.keys), "");
     }
 
     // Codex：上下是空行，第一行以「›」开头（openai/codex 的 draft_composer 快照）
@@ -871,6 +926,45 @@ mod tests {
         let b = terminal_box(&empty, 1, 3).unwrap();
         assert_eq!(b.text, "");
         assert!(b.delete(VoiceCommand::DeleteAll).is_err());
+    }
+
+    #[test]
+    fn long_terminal_translation_clears_by_line_and_pastes_in_chunks() {
+        let lines = screen(&[
+            "▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+            " * 第一行很长的语音输入内容继续往后说一",
+            "   第二行继续说话这里有很多很多字",
+            "   第三行继续说话这里也有很多字",
+            "   第四行继续说话最后一句结束。",
+            "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+        ]);
+        let b = terminal_box(&lines, 4, 18).unwrap();
+        assert_eq!(b.rows, 4);
+        let translated = (0..120)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let change = b.replace(&translated);
+        // 清空用 Ctrl+U 按可见行数清，不发上百次逐字退格
+        assert!(change
+            .keys
+            .iter()
+            .all(|k| !matches!(k, Key::Backspace(n) if *n > 1)));
+        let pastes: Vec<&str> = change
+            .keys
+            .iter()
+            .filter_map(|k| match k {
+                Key::TerminalPaste(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(pastes.len() >= 2, "长译文应分块粘贴：{pastes:?}");
+        assert!(
+            pastes
+                .iter()
+                .all(|s| s.chars().count() <= TERMINAL_PASTE_CHUNK_CHARS)
+        );
+        assert_eq!(apply(&b.text, &change.keys), translated);
     }
 }
 

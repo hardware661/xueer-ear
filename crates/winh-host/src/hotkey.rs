@@ -587,6 +587,7 @@ fn record(
                     translation = VoiceTranslation::start(source, target, input, typed)
                         .map_err(|reason| panel.listening_notice(&format!("翻译失败：{reason}")))
                         .ok();
+                    clock.set_busy(translation.is_some(), Instant::now());
                     if translation.is_some() {
                         panel.set(Look::Connecting);
                     }
@@ -599,15 +600,23 @@ fn record(
         {
             println!("翻译作废：输入框在等译文时变了");
             translation = None;
+            clock.set_busy(false, Instant::now());
             panel.set(Look::Listening);
         }
         if let Some(job) = translation.as_ref()
             && let Some(result) = job.try_result()
         {
             let job = translation.take().expect("checked above");
-            if apply_translation(job, result, &mut live, panel) {
+            if apply_translation(
+                job,
+                result,
+                &mut live,
+                panel,
+                release.load(Ordering::Acquire),
+            ) {
                 typed += 1;
             }
+            clock.set_busy(false, Instant::now());
         }
         if release.load(Ordering::Acquire) && !wave_probe {
             return Ok(());
@@ -623,6 +632,7 @@ fn record(
         println!("没找到输入框，这轮 {} 字放进剪贴板", text.chars().count());
     }
     if let Err(error) = result {
+        clock.set_busy(false, Instant::now());
         // 屏幕上已经出的字不动；还没说定的那截原样存进历史，免得白说
         if !stopped.load(Ordering::Acquire) {
             post.keep_unfinished(live.leftover(), crate::broker::now_ms());
@@ -637,13 +647,14 @@ fn record(
     if let Some(job) = translation {
         match job.wait(|| still_current(job.input)) {
             Some(result) if still_current(job.input) => {
-                apply_translation(job, result, &mut live, panel);
+                apply_translation(job, result, &mut live, panel, true);
             }
             _ => {
                 println!("翻译作废：这轮已结束，输入框变了");
                 panel.notice("翻译回来时输入框已经变了，没替换");
             }
         }
+        clock.set_busy(false, Instant::now());
     }
     if missed_speech && !typed_any && !translated_requested && !stopped.load(Ordering::Acquire) {
         crate::sound::play(crate::sound::Cue::Missed, settings.sounds_enabled);
@@ -859,9 +870,19 @@ fn apply_translation(
     result: Result<String, String>,
     live: &mut Live,
     panel: &PanelHandle,
+    stopped_listening: bool,
 ) -> bool {
     let waited = job.started.elapsed().as_millis();
-    panel.set(Look::Listening);
+    let show_notice = |message: &str| {
+        if stopped_listening {
+            panel.notice(message);
+        } else {
+            panel.listening_notice(message);
+        }
+    };
+    if !stopped_listening {
+        panel.set(Look::Listening);
+    }
     let translated = match result {
         Ok(text) => text,
         Err(reason) => {
@@ -870,7 +891,7 @@ fn apply_translation(
                 job.source.text.chars().count()
             );
             eprintln!("翻译失败：{reason}");
-            panel.listening_notice(&format!("翻译失败：{reason}"));
+            show_notice(&format!("翻译失败：{reason}"));
             return false;
         }
     };
@@ -878,7 +899,7 @@ fn apply_translation(
         let now = inputbox::read(job.source.kind == Kind::Terminal, &|_| {}, panel.hwnd());
         if now.as_ref().map(|b| b.text.as_str()) != Ok(job.source.text.as_str()) {
             println!("翻译回来：输入框已经变了，没替换（{waited} ms）");
-            panel.listening_notice("翻译回来时输入框已经变了，没替换");
+            show_notice("翻译回来时输入框已经变了，没替换");
             return false;
         }
     }
@@ -886,7 +907,7 @@ fn apply_translation(
     let change = job.source.replace(&translated);
     if let Err(reason) = try_send_keys(&change.keys) {
         println!("翻译回来：{reason}（{waited} ms）");
-        panel.listening_notice(&format!("译文没换上：{reason}"));
+        show_notice(&format!("译文没换上：{reason}"));
         return true;
     }
     live.box_changed(&change.after);
@@ -1385,6 +1406,13 @@ fn try_send_keys(keys: &[Key]) -> Result<(), String> {
                     inputs.extend(tap(VK_BACK));
                 }
             }
+            Key::ClearLine => {
+                flush(&mut inputs);
+                inputs.push(key(VK_CONTROL, 0, 0));
+                inputs.extend(tap(u16::from(b'U')));
+                inputs.push(key(VK_CONTROL, 0, KEYEVENTF_KEYUP));
+                flush(&mut inputs);
+            }
             Key::Paste(text) => {
                 flush(&mut inputs);
                 let press = || {
@@ -1403,6 +1431,27 @@ fn try_send_keys(keys: &[Key]) -> Result<(), String> {
                     }
                     Err(crate::clipboard::PasteError::NotTaken) => {
                         outcome = Err("粘贴了，但输入框没接收".to_owned());
+                    }
+                }
+            }
+            Key::TerminalPaste(text) => {
+                flush(&mut inputs);
+                let press = || {
+                    let mut ctrl_shift_v = vec![key(VK_CONTROL, 0, 0), key(VK_SHIFT, 0, 0)];
+                    ctrl_shift_v.extend(tap(u16::from(b'V')));
+                    ctrl_shift_v.push(key(VK_SHIFT, 0, KEYEVENTF_KEYUP));
+                    ctrl_shift_v.push(key(VK_CONTROL, 0, KEYEVENTF_KEYUP));
+                    flush(&mut ctrl_shift_v);
+                };
+                match crate::clipboard::paste(text, &press) {
+                    Ok(()) => {}
+                    Err(crate::clipboard::PasteError::NotPressed(reason)) => {
+                        eprintln!("终端没法粘贴（{reason}），改成打字");
+                        try_send_keys(&[Key::Text(text.clone())])?;
+                    }
+                    Err(crate::clipboard::PasteError::NotTaken) => {
+                        eprintln!("终端未接收 Ctrl+Shift+V 粘贴，改成打字");
+                        try_send_keys(&[Key::Text(text.clone())])?;
                     }
                 }
             }
